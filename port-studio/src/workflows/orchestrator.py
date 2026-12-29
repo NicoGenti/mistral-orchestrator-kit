@@ -156,11 +156,17 @@ async def plan(spec: dict, findings: dict) -> dict:
         f"Task spec:\n{json.dumps(spec)}\n\nFindings:\n{findings['findings']}"
     )
     slug = spec.get("slug") or "plan-1"
+    print(f"[kit] planner output: length={len(plan_body)}", flush=True)
     return {"plan_body": plan_body, "slug": slug}
 
 
 @workflows.activity()
 async def board_new(slug: str, plan_body: str, memory_id: str) -> dict:
+    if not plan_body or not plan_body.strip():
+        return {
+            "status": "error",
+            "error": "planner returned an empty plan body; refusing to create an empty card",
+        }
     result = plan_board.new(_github_token(), _target_repo(), slug, plan_body)
     if result.status == "error":
         return result.to_dict()
@@ -178,12 +184,39 @@ async def implement_phase(spec: dict, phase: str, slug: str) -> dict:
     developer = Specialist("developer-fixer", "TIER_CODE", repo)
     card = repo.read(f"plan/in-progress/{slug}.md") or repo.read(f"plan/draft/{slug}.md")
     result = developer.ask(
-        "Implement exactly this phase of the plan card. Write the changed file "
-        "contents in fenced blocks, each preceded by its full path. Never touch "
-        "anything outside Scope.\n\n"
+        "Implement exactly this phase of the plan card. For every file you "
+        "create or change, output one fenced code block whose info string is "
+        "the file's full path from the repository root, like "
+        "```utils/temperature.py — and nothing else inside the block except "
+        "the complete file content. Never touch anything outside Scope.\n\n"
         f"Phase: {phase}\n\nCard:\n{card}\n\nTask spec:\n{json.dumps(spec)}"
     )
     return {"implementation": result}
+
+
+def _parse_code_blocks(text: str) -> list[dict]:
+    import re
+
+    blocks = []
+    pattern = re.compile(r"```([^\s`]+)\n(.*?)```", re.DOTALL)
+    for info, body in pattern.findall(text):
+        if "/" in info or info.endswith((".py", ".md", ".ts", ".js", ".json", ".txt", ".toml", ".yml", ".yaml")):
+            blocks.append({"path": info, "content": body})
+    return blocks
+
+
+@workflows.activity()
+async def apply_files(spec: dict, outputs: list[dict], message: str) -> dict:
+    """Materialize fenced-block files into the repository."""
+    repo = _repo()
+    written = []
+    for block in outputs:
+        path = block["path"]
+        if ".." in path or path.startswith("/"):
+            return {"status": "error", "error": f"refusing unsafe path: {path}"}
+        repo.write(path, block["content"], message)
+        written.append(path)
+    return {"status": "ok", "written": written}
 
 
 @workflows.activity()
@@ -191,8 +224,9 @@ async def test_phase(spec: dict, implementation: dict, slug: str) -> dict:
     tester = Specialist("test-engineer", "TIER_CODE", _repo())
     tests = tester.ask(
         "Write the tests for this implementation as instructed by the card's "
-        "Test Plan, and state the exact verification command. Fenced blocks "
-        "with full paths.\n\nCard:\n"
+        "Test Plan, and state the exact verification command. Every test file "
+        "is one fenced code block whose info string is its full path, like "
+        "```tests/test_temperature.py — complete file content inside.\n\nCard:\n"
         f"{_repo().read(f'plan/in-progress/{slug}.md')}\n\n"
         f"Implementation:\n{implementation['implementation']}"
     )
@@ -203,6 +237,16 @@ async def test_phase(spec: dict, implementation: dict, slug: str) -> dict:
 async def review(spec: dict, slug: str, security_sensitive: bool) -> dict:
     repo = _repo()
     card = repo.read(f"plan/in-progress/{slug}.md")
+    lowered = (card or "").lower()
+    if not card or all(
+        section not in lowered
+        for section in ("goal", "success criteria", "scope", "test plan")
+    ):
+        return {
+            "review": "VERDICT: REJECTED — plan card is empty or lacks its required sections",
+            "security_review": None,
+            "approved": False,
+        }
     reviewer = Specialist("code-reviewer", "TIER_REVIEW", repo)
     review = reviewer.ask(
         "Review the change described by this card against its Success "
@@ -342,9 +386,35 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
 
         rounds = 0
         while rounds < memory["max_review_rounds"]:
-            await implement_phase(spec, f"round {rounds + 1}", planned["slug"])
-            implementation = {"implementation": "see repo"}
-            await test_phase(spec, implementation, planned["slug"])
+            implementation = await implement_phase(
+                spec, f"round {rounds + 1}", planned["slug"]
+            )
+            impl_files = _parse_code_blocks(implementation["implementation"])
+            if impl_files:
+                applied = await apply_files(
+                    spec, impl_files, f"kit: implement {planned['slug']} round {rounds + 1}"
+                )
+                if applied.get("status") == "error":
+                    return workflows_mistralai.ChatAssistantWorkflowOutput(
+                        content=[workflows_mistralai.TextOutput(
+                            text=f"Apply error: {applied['error']}"
+                        )]
+                    )
+                await workflows_mistralai.send_assistant_message(
+                    f"Implementate {len(applied['written'])} file: {', '.join(applied['written'])}"
+                )
+            tested = await test_phase(spec, implementation, planned["slug"])
+            test_files = _parse_code_blocks(tested["tests"])
+            if test_files:
+                applied_tests = await apply_files(
+                    spec, test_files, f"kit: tests {planned['slug']} round {rounds + 1}"
+                )
+                if applied_tests.get("status") == "error":
+                    return workflows_mistralai.ChatAssistantWorkflowOutput(
+                        content=[workflows_mistralai.TextOutput(
+                            text=f"Apply error: {applied_tests['error']}"
+                        )]
+                    )
             verdict = await review(spec, planned["slug"], spec["security_sensitive"])
             if verdict["approved"]:
                 break
