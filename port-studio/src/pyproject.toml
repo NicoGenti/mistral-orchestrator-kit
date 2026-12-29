@@ -1,0 +1,13 @@
+[project]
+name = "mistral-orchestrator-worker"
+version = "0.1.0"
+description = "Managed workflow worker for the mistral-orchestrator-kit (port-studio)."
+requires-python = ">=3.12"
+dependencies = [
+    "mistralai-workflows[mistralai]>=4.0,<5",
+    "mistralai>=3.0",
+    "pygithub>=2.5",
+]
+
+[dependency-groups]
+dev = []
