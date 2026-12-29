@@ -12,9 +12,6 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from github import Github  # type: ignore
-from github.GithubException import GithubException  # type: ignore
-
 BOARD_ROOT = "plan"
 COLUMNS = ("draft", "in-progress", "qa", "complete")
 REQUIRED_SECTIONS = (
@@ -42,8 +39,15 @@ class BoardResult:
 
 
 def _repo(github_token: str, repo_name: str):
-    gh = Github(github_token)
-    return gh.get_repo(repo_name)
+    from github import Github  # type: ignore
+
+    return Github(github_token).get_repo(repo_name)
+
+
+def _exc():
+    from github.GithubException import GithubException  # type: ignore
+
+    return GithubException
 
 
 def _board_path(column: str, slug: str) -> str:
@@ -82,7 +86,7 @@ def check(github_token: str, repo_name: str) -> BoardResult:
                 result.warnings.extend(
                     f"{f.path}: {w}" for w in _check_card(f.decoded_content.decode("utf-8"))
                 )
-        except GithubException as exc:
+        except _exc() as exc:
             if exc.status == 404:
                 result.warnings.append(f"missing column: {column}")
             else:
@@ -97,7 +101,7 @@ def new(github_token: str, repo_name: str, slug: str, body: str) -> BoardResult:
     try:
         repo.get_contents(path)
         return BoardResult(status="error", error=f"plan already exists: {path}")
-    except GithubException:
+    except _exc():
         pass
     content = "---\n" f"created: {_now()}\n" "---\n\n" + body
     repo.create_file(path, f"plan_board new: {slug}", content, branch="main")
