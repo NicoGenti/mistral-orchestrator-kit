@@ -1,0 +1,66 @@
+# Managed worker (port-studio/src)
+
+Standalone worker project for the managed deployment of the
+`mistral-orchestrator` workflow. Build directory: this folder
+(`build_directory: port-studio/src` in the deployment spec).
+
+## Layout
+
+```
+port-studio/src/
+├── Dockerfile                  # worker image (docs: managed deployments)
+├── pyproject.toml / uv.lock
+├── entrypoints/worker.py       # discovers workflows in the `workflows` package
+├── workflows/
+│   ├── orchestrator.py         # the conversational workflow + kit activities
+│   ├── special.py              # tier→model binding, contract-driven specialists
+│   ├── plan_board.py           # deterministic plan-board port (check/move/new/adopt/claim)
+│   └── repo_io.py              # GitHub repository access (memory, board, code)
+└── contracts/                  # snapshot of contracts/ (scripts/sync-contracts.sh)
+```
+
+## Configuration (deployment environment)
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `KIT_GITHUB_TOKEN` | GitHub PAT with read/write on the target repo (**required** — create it as a workspace secret and bind it to the deployment) | — |
+| `KIT_TARGET_REPO` | `owner/repo` the kit works on | `NicoGenti/mistral-kit-test` |
+| `KIT_MODEL_ROUTER` | TIER_ROUTER model | `mistral-small-latest` |
+| `KIT_MODEL_REASONING` | TIER_REASONING model | `mistral-large-latest` |
+| `KIT_MODEL_CODE` | TIER_CODE model | `codestral-latest` |
+| `KIT_MODEL_FAST` | TIER_FAST model | `mistral-small-latest` |
+| `KIT_MODEL_REVIEW` | TIER_REVIEW model | `mistral-large-latest` |
+| `KIT_MAX_REVIEW_ROUNDS` | review-rejection loop cap | `2` |
+
+Tier fallbacks (one hop, per the contracts): `TIER_ROUTER → TIER_REASONING`,
+`TIER_REVIEW → TIER_CODE`.
+
+## Run locally
+
+```bash
+uv sync --frozen
+export MISTRAL_API_KEY=...      # your API key (local dev only)
+export KIT_GITHUB_TOKEN=...     # PAT for the target repo
+uv run python -m entrypoints.worker
+```
+
+## Deploy (managed)
+
+1. Push the repo; install the [Mistral GitHub App](https://github.com/apps/mistralai) on it.
+2. Create the secret `KIT_GITHUB_TOKEN` in the deployment's workspace.
+3. Create the deployment with:
+   - repository: this repo, branch `main`
+   - `build_directory`: `port-studio/src`
+   - `dockerfile_path`: `Dockerfile`
+4. Run `mistral-orchestrator` from Studio or attach it in Vibe Work
+   (it returns `ChatAssistantWorkflowOutput`, so it publishes as an assistant).
+
+## Notes
+
+- The router invariant is structural: the intake step calls only the router
+  model with a classification prompt; it has no write primitives.
+- Session memory shards: `.context/sessions/<session-id>/` in the target repo
+  (progress / decisions / issues, append-only).
+- Plan board operations follow `contracts/board/PLAN-BOARD.md`; mutations
+  stay under `plan/` and the claim frontmatter enforces single-session
+  ownership of an in-progress card.
