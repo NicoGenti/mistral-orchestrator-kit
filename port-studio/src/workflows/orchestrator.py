@@ -43,7 +43,18 @@ class KitInput(BaseModel):
 
 
 def _repo() -> Repo:
-    return Repo(_github_token(), _target_repo())
+    token = _github_token()
+    kind = (
+        "ghp_" if token.startswith("ghp_")
+        else "github_pat_" if token.startswith("github_pat_")
+        else "other" if token
+        else "empty"
+    )
+    print(
+        f"[kit] github token diagnostic: length={len(token)} kind={kind}",
+        flush=True,
+    )
+    return Repo(token, _target_repo())
 
 
 def _session_paths(execution_id: str) -> dict[str, str]:
