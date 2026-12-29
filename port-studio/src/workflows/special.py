@@ -10,32 +10,34 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 
 from .repo_io import Repo
-
-CONTRACTS = Path(__file__).resolve().parent.parent / "contracts"
-
-TIER_MODELS: dict[str, str] = {
-    "TIER_ROUTER": os.environ.get("KIT_MODEL_ROUTER", "mistral-small-latest"),
-    "TIER_REASONING": os.environ.get("KIT_MODEL_REASONING", "mistral-large-latest"),
-    "TIER_CODE": os.environ.get("KIT_MODEL_CODE", "codestral-latest"),
-    "TIER_FAST": os.environ.get("KIT_MODEL_FAST", "mistral-small-latest"),
-    "TIER_REVIEW": os.environ.get("KIT_MODEL_REVIEW", "mistral-large-latest"),
-}
 
 TIER_FALLBACKS = {"TIER_ROUTER": "TIER_REASONING", "TIER_REVIEW": "TIER_CODE"}
 
 
+def _tier_models() -> dict[str, str]:
+    return {
+        "TIER_ROUTER": os.environ.get("KIT_MODEL_ROUTER", "mistral-small-latest"),
+        "TIER_REASONING": os.environ.get("KIT_MODEL_REASONING", "mistral-large-latest"),
+        "TIER_CODE": os.environ.get("KIT_MODEL_CODE", "codestral-latest"),
+        "TIER_FAST": os.environ.get("KIT_MODEL_FAST", "mistral-small-latest"),
+        "TIER_REVIEW": os.environ.get("KIT_MODEL_REVIEW", "mistral-large-latest"),
+    }
+
+
 def resolve_model(tier: str) -> str:
-    if tier in TIER_MODELS:
-        return TIER_MODELS[tier]
-    return TIER_MODELS[TIER_FALLBACKS[tier]]
+    models = _tier_models()
+    if tier in models:
+        return models[tier]
+    return models[TIER_FALLBACKS[tier]]
 
 
 def load_contract(agent_id: str) -> str:
-    path = CONTRACTS / "agents" / f"{agent_id}.md"
-    text = path.read_text(encoding="utf-8")
+    from pathlib import Path
+
+    contracts = Path(__file__).resolve().parent.parent / "contracts"
+    text = (contracts / "agents" / f"{agent_id}.md").read_text(encoding="utf-8")
     body = text.split("---", 2)[-1]
     return " ".join(body.split())
 
@@ -49,6 +51,8 @@ class Specialist:
         self.repo = repo
         self.model = resolve_model(tier)
         self.system = load_contract(agent_id)
+        # Specialist instances are created inside activities only; nothing in
+        # this module runs at import time.
 
     def ask(self, prompt: str, json_mode: bool = False) -> str:
         from mistralai.client import Mistral
