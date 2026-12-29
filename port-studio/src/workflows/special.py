@@ -12,8 +12,6 @@ import json
 import os
 from pathlib import Path
 
-from mistralai.client import Mistral
-
 from .repo_io import Repo
 
 CONTRACTS = Path(__file__).resolve().parent.parent / "contracts"
@@ -53,6 +51,8 @@ class Specialist:
         self.system = load_contract(agent_id)
 
     def ask(self, prompt: str, json_mode: bool = False) -> str:
+        from mistralai.client import Mistral
+
         client = Mistral()
         kwargs: dict = {}
         if json_mode:
