@@ -23,7 +23,7 @@ port-studio/src/
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `KIT_GITHUB_TOKEN` | GitHub PAT with read/write on the target repo (**required** — create it as a workspace secret and bind it to the deployment) | — |
+| `kit_github_token` | GitHub PAT with read/write on the target repo (**required** — created as the workspace secret `kit_github_token`; the binding keeps the secret's case, and the worker also accepts `KIT_GITHUB_TOKEN`) | — |
 | `KIT_TARGET_REPO` | `owner/repo` the kit works on | `NicoGenti/mistral-kit-test` |
 | `KIT_MODEL_ROUTER` | TIER_ROUTER model | `mistral-small-latest` |
 | `KIT_MODEL_REASONING` | TIER_REASONING model | `mistral-large-latest` |
@@ -47,7 +47,7 @@ uv run python -m entrypoints.worker
 ## Deploy (managed)
 
 1. Push the repo; install the [Mistral GitHub App](https://github.com/apps/mistralai) on it.
-2. Create the secret `KIT_GITHUB_TOKEN` in the deployment's workspace.
+2. Create the secret `kit_github_token` in the deployment's workspace (lowercase: the binding carries the secret's name verbatim into the environment).
 3. Create the deployment with:
    - repository: this repo, branch `main`
    - `build_directory`: `port-studio/src`

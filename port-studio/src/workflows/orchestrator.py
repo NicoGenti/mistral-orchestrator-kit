@@ -21,7 +21,11 @@ from .repo_io import Repo
 from .special import Specialist, render_task_spec, task_spec_is_complete
 
 TARGET_REPO = os.environ.get("KIT_TARGET_REPO", "NicoGenti/mistral-kit-test")
-GITHUB_TOKEN = os.environ.get("KIT_GITHUB_TOKEN", "")
+GITHUB_TOKEN = (
+    os.environ.get("kit_github_token")
+    or os.environ.get("KIT_GITHUB_TOKEN")
+    or ""
+)
 
 MAX_PHASES = int(os.environ.get("KIT_MAX_PHASES", "3"))
 MAX_REVIEW_ROUNDS = int(os.environ.get("KIT_MAX_REVIEW_ROUNDS", "2"))
