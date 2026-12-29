@@ -42,6 +42,27 @@ def load_contract(agent_id: str) -> str:
     return " ".join(body.split())
 
 
+def _text_of(content: object) -> str:
+    """Normalize model content to plain text.
+
+    Reasoning models return content as a list of chunks (thinking/text);
+    activities take plain strings, so keep text chunks and drop the rest.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for chunk in content:
+            if isinstance(chunk, dict):
+                text = chunk.get("text")
+                if isinstance(text, str) and text:
+                    parts.append(text)
+            elif isinstance(chunk, str):
+                parts.append(chunk)
+        return "\n".join(parts)
+    return str(content)
+
+
 class Specialist:
     """A contract-bound model caller with an explicit write surface."""
 
@@ -70,7 +91,7 @@ class Specialist:
             temperature=0.25,
             **kwargs,
         )
-        content = response.choices[0].message.content or ""
+        content = _text_of(response.choices[0].message.content)
         if json_mode:
             try:
                 return json.loads(content)
