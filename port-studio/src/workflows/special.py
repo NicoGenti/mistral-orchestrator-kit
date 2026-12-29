@@ -82,16 +82,43 @@ class Specialist:
         kwargs: dict = {}
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
+        system = (
+            self.system
+            + " Runtime: NO tools are available in this port. Never attempt "
+            "tool calls, never reference dispatching; produce your entire "
+            "answer as plain text or markdown."
+        )
         response = client.chat.complete(
             model=self.model,
             messages=[
-                {"role": "system", "content": self.system},
+                {"role": "system", "content": system},
                 {"role": "user", "content": prompt},
             ],
             temperature=0.25,
             **kwargs,
         )
         choice = response.choices[0]
+        if choice.finish_reason == "tool_calls" or not _text_of(choice.message.content):
+            print(
+                f"[kit] {self.agent_id}: retrying with explicit no-tool instruction "
+                f"(finish={choice.finish_reason})",
+                flush=True,
+            )
+            response = client.chat.complete(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": prompt},
+                    {
+                        "role": "user",
+                        "content": "Reminder: you have no tools and cannot call "
+                        "anything. Write your complete answer now, as text.",
+                    },
+                ],
+                temperature=0.25,
+                **kwargs,
+            )
+            choice = response.choices[0]
         raw = choice.message.content
         shape = (
             "str" if isinstance(raw, str)
