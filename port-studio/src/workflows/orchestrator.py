@@ -198,17 +198,32 @@ async def implement_phase(spec: dict, phase: str, slug: str) -> dict:
 def _parse_code_blocks(text: str) -> list[dict]:
     import re
 
-    blocks = []
-    pattern = re.compile(
-        r"^(?P<fence>`{3,})(?P<info>[^\s`]+)\n"
-        r"(?P<body>.*?)^(?P=fence)[ \t]*$",
-        re.DOTALL | re.MULTILINE,
-    )
-    for match in pattern.finditer(text):
+    lines = text.splitlines(keepends=True)
+    starts = []
+    for index, line in enumerate(lines):
+        match = re.match(
+            r"^(?P<fence>`{3,})(?P<info>[^\s`]+)[ \t]*\r?\n?$", line
+        )
+        if not match:
+            continue
         info = match.group("info")
-        body = match.group("body")
         if "/" in info or info.endswith((".py", ".md", ".ts", ".js", ".json", ".txt", ".toml", ".yml", ".yaml")):
-            blocks.append({"path": info, "content": body})
+            starts.append((index, match.group("fence"), info))
+
+    blocks = []
+    for position, (start, fence, info) in enumerate(starts):
+        end = starts[position + 1][0] if position + 1 < len(starts) else len(lines)
+        closing = None
+        for index in range(start + 1, end):
+            if re.match(rf"^{re.escape(fence)}[ \t]*\r?\n?$", lines[index]):
+                closing = index
+                if len(fence) > 3:
+                    break
+        if closing is not None:
+            blocks.append({
+                "path": info,
+                "content": "".join(lines[start + 1:closing]),
+            })
     return blocks
 
 
