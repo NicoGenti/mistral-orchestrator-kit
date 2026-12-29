@@ -91,7 +91,30 @@ class Specialist:
             temperature=0.25,
             **kwargs,
         )
-        content = _text_of(response.choices[0].message.content)
+        choice = response.choices[0]
+        raw = choice.message.content
+        shape = (
+            "str" if isinstance(raw, str)
+            else ",".join(
+                c.get("type", "?") if isinstance(c, dict) else type(c).__name__
+                for c in raw
+            ) if isinstance(raw, list)
+            else str(type(raw).__name__)
+        )
+        print(
+            f"[kit] {self.agent_id} response: shape={shape} "
+            f"finish={choice.finish_reason} "
+            f"usage={getattr(response, 'usage', None) and response.usage.completion_tokens}",
+            flush=True,
+        )
+        content = _text_of(raw)
+        if not content:
+            for attr in ("reasoning_content", "reasoning"):
+                alt = getattr(choice.message, attr, None)
+                if alt:
+                    print(f"[kit] {self.agent_id}: falling back to {attr}", flush=True)
+                    content = _text_of(alt)
+                    break
         if json_mode:
             try:
                 return json.loads(content)
