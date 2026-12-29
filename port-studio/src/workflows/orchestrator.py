@@ -187,8 +187,9 @@ async def implement_phase(spec: dict, phase: str, slug: str) -> dict:
         "Implement exactly this phase of the plan card. For every file you "
         "create or change, output one fenced code block whose info string is "
         "the file's full path from the repository root, like "
-        "```utils/temperature.py — and nothing else inside the block except "
-        "the complete file content. Never touch anything outside Scope.\n\n"
+        "````utils/temperature.py — and nothing else inside the block except "
+        "the complete file content. Use four backticks for the outer block and "
+        "preserve any nested fences. Never touch anything outside Scope.\n\n"
         f"Phase: {phase}\n\nCard:\n{card}\n\nTask spec:\n{json.dumps(spec)}"
     )
     return {"implementation": result}
@@ -198,8 +199,14 @@ def _parse_code_blocks(text: str) -> list[dict]:
     import re
 
     blocks = []
-    pattern = re.compile(r"```([^\s`]+)\n(.*?)```", re.DOTALL)
-    for info, body in pattern.findall(text):
+    pattern = re.compile(
+        r"^(?P<fence>`{3,})(?P<info>[^\s`]+)\n"
+        r"(?P<body>.*?)^(?P=fence)[ \t]*$",
+        re.DOTALL | re.MULTILINE,
+    )
+    for match in pattern.finditer(text):
+        info = match.group("info")
+        body = match.group("body")
         if "/" in info or info.endswith((".py", ".md", ".ts", ".js", ".json", ".txt", ".toml", ".yml", ".yaml")):
             blocks.append({"path": info, "content": body})
     return blocks
@@ -226,7 +233,8 @@ async def test_phase(spec: dict, implementation: dict, slug: str) -> dict:
         "Write the tests for this implementation as instructed by the card's "
         "Test Plan, and state the exact verification command. Every test file "
         "is one fenced code block whose info string is its full path, like "
-        "```tests/test_temperature.py — complete file content inside.\n\nCard:\n"
+        "````tests/test_temperature.py — complete file content inside. Use four "
+        "backticks for the outer block and preserve any nested fences.\n\nCard:\n"
         f"{_repo().read(f'plan/in-progress/{slug}.md')}\n\n"
         f"Implementation:\n{implementation['implementation']}"
     )
