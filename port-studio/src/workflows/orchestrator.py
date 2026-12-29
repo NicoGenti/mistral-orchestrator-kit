@@ -257,7 +257,9 @@ async def test_phase(spec: dict, implementation: dict, slug: str) -> dict:
 
 
 @workflows.activity()
-async def review(spec: dict, slug: str, security_sensitive: bool) -> dict:
+async def review(
+    spec: dict, slug: str, security_sensitive: bool, paths: list[str]
+) -> dict:
     repo = _repo()
     card = repo.read(f"plan/in-progress/{slug}.md")
     lowered = (card or "").lower()
@@ -270,19 +272,52 @@ async def review(spec: dict, slug: str, security_sensitive: bool) -> dict:
             "security_review": None,
             "approved": False,
         }
+
+    changed_files = []
+    missing = []
+    for path in paths:
+        content = repo.read(path)
+        if content is None:
+            missing.append(path)
+        else:
+            changed_files.append(f"### {path}\n\n{content}")
+    if not paths or missing:
+        reason = (
+            "no changed files supplied"
+            if not paths
+            else "missing changed files: " + ", ".join(missing)
+        )
+        return {
+            "review": f"VERDICT: REJECTED — {reason}",
+            "security_review": None,
+            "approved": False,
+        }
+
+    file_context = "\n\n".join(changed_files)
     reviewer = Specialist("code-reviewer", "TIER_REVIEW", repo)
     review = reviewer.ask(
-        "Review the change described by this card against its Success "
-        "Criteria. Reply with `VERDICT: APPROVED` or `VERDICT: REJECTED` "
-        "followed by findings, one per line.\n\nCard:\n" + str(card)
+        "Review the actual changed files against the card's Success "
+        "Criteria. The contents below were read from the repository after "
+        "the writes; cite file:line for findings. Assess the supplied code, "
+        "do not reject solely because commands cannot be executed, and "
+        "separate unverified checks from concrete findings. Reply with "
+        "`VERDICT: APPROVED` or `VERDICT: REJECTED` followed by findings, "
+        "one per line.\n\nCard:\n"
+        + str(card)
+        + "\n\nChanged files:\n\n"
+        + file_context
     )
     security_review = None
     if security_sensitive:
         guard = Specialist("security", "TIER_REASONING", repo)
         security_review = guard.ask(
-            "Security review of this card: vulnerabilities, threat model "
-            "gaps, hardening. `VERDICT: APPROVED` or `VERDICT: REJECTED` with "
-            "findings.\n\nCard:\n" + str(card)
+            "Security review of these actual changed files and card: "
+            "vulnerabilities, threat model gaps, hardening. "
+            "`VERDICT: APPROVED` or `VERDICT: REJECTED` with findings."
+            "\n\nCard:\n"
+            + str(card)
+            + "\n\nChanged files:\n\n"
+            + file_context
         )
     return {
         "review": review,
@@ -408,6 +443,8 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
         )
 
         rounds = 0
+        written_files = []
+        approved = False
         while rounds < memory["max_review_rounds"]:
             implementation = await implement_phase(
                 spec, f"round {rounds + 1}", planned["slug"]
@@ -423,6 +460,9 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
                             text=f"Apply error: {applied['error']}"
                         )]
                     )
+                written_files.extend(
+                    path for path in applied["written"] if path not in written_files
+                )
                 await workflows_mistralai.send_assistant_message(
                     f"Implementate {len(applied['written'])} file: {', '.join(applied['written'])}"
                 )
@@ -438,8 +478,16 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
                             text=f"Apply error: {applied_tests['error']}"
                         )]
                     )
-            verdict = await review(spec, planned["slug"], spec["security_sensitive"])
+                written_files.extend(
+                    path
+                    for path in applied_tests["written"]
+                    if path not in written_files
+                )
+            verdict = await review(
+                spec, planned["slug"], spec["security_sensitive"], written_files
+            )
             if verdict["approved"]:
+                approved = True
                 break
             rounds += 1
             await write_memory(
@@ -449,6 +497,17 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
                 f"Review round {rounds} rifiutata:\n{verdict['review'][:1200]}"
             )
 
+        if not approved:
+            return workflows_mistralai.ChatAssistantWorkflowOutput(
+                content=[workflows_mistralai.TextOutput(
+                    text=(
+                        f"Card `{planned['slug']}` non completata: review non "
+                        f"approvata dopo {rounds} round. Resta in "
+                        f"`plan/in-progress/{planned['slug']}.md`."
+                    )
+                )]
+            )
+
         await board_move(planned["slug"], "in-progress", "qa")
         await board_move(planned["slug"], "qa", "complete")
         coaching = await coach(spec, planned["slug"])
@@ -456,7 +515,7 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
         await write_memory(execution_id, "progress", f"closed: {planned['slug']}")
 
         closing = (
-            f"Card `{planned['slug']}` completata ({memory['max_review_rounds'] - rounds} round di review).\n"
+            f"Card `{planned['slug']}` completata ({rounds + 1} round di review).\n"
             f"Comprehension: {coaching['coach'][:400]}\n"
             f"Memoria di sessione: {paths['shard']}"
         )
