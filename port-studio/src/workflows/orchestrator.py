@@ -20,15 +20,20 @@ from . import plan_board
 from .repo_io import Repo
 from .special import Specialist, render_task_spec, task_spec_is_complete
 
-TARGET_REPO = os.environ.get("KIT_TARGET_REPO", "NicoGenti/mistral-kit-test")
-GITHUB_TOKEN = (
-    os.environ.get("kit_github_token")
-    or os.environ.get("KIT_GITHUB_TOKEN")
-    or ""
-)
+def _target_repo() -> str:
+    return os.environ.get("KIT_TARGET_REPO", "NicoGenti/mistral-kit-test")
 
-MAX_PHASES = int(os.environ.get("KIT_MAX_PHASES", "3"))
-MAX_REVIEW_ROUNDS = int(os.environ.get("KIT_MAX_REVIEW_ROUNDS", "2"))
+
+def _github_token() -> str:
+    return (
+        os.environ.get("kit_github_token")
+        or os.environ.get("kit_github_token")
+        or ""
+    )
+
+
+def _max_review_rounds() -> int:
+    return int(os.environ.get("KIT_MAX_REVIEW_ROUNDS", "2"))
 
 
 class KitInput(BaseModel):
@@ -38,7 +43,7 @@ class KitInput(BaseModel):
 
 
 def _repo() -> Repo:
-    return Repo(GITHUB_TOKEN, TARGET_REPO)
+    return Repo(_github_token(), _target_repo())
 
 
 def _session_paths(execution_id: str) -> dict[str, str]:
@@ -81,6 +86,8 @@ async def bootstrap() -> dict:
         profiler_ran = True
     return {
         "session_id": uuid.uuid4().hex[:16],
+        "target_repo": _target_repo(),
+        "max_review_rounds": _max_review_rounds(),
         "profile": repo.read(".mistral-kit/PROJECT-PROFILE.md"),
         "repo_map": repo.read(".context/repo-map.md"),
         "legacy_progress": repo.read(".context/progress.md"),
@@ -119,7 +126,7 @@ async def explore(spec: dict) -> dict:
     explorer = Specialist("explorer", "TIER_FAST", repo)
     repo_map = repo.read(".context/repo-map.md")
     findings = explorer.ask(
-        f"Explore the repository {TARGET_REPO} at depth 'medium' for this task "
+        f"Explore the repository {_target_repo()} at depth 'medium' for this task "
         f"spec. Repo map:\n{repo_map}\n\nTask spec:\n{json.dumps(spec)}\n\n"
         "Report findings as one line per item: `path — finding`."
     )
@@ -143,11 +150,11 @@ async def plan(spec: dict, findings: dict) -> dict:
 
 @workflows.activity()
 async def board_new(slug: str, plan_body: str, memory_id: str) -> dict:
-    result = plan_board.new(GITHUB_TOKEN, TARGET_REPO, slug, plan_body)
+    result = plan_board.new(_github_token(), _target_repo(), slug, plan_body)
     if result.status == "error":
         return result.to_dict()
     claim = plan_board.claim(
-        GITHUB_TOKEN, TARGET_REPO, "draft", slug, memory_id
+        _github_token(), _target_repo(), "draft", slug, memory_id
     )
     out = result.to_dict()
     out["claim"] = claim.to_dict()
@@ -220,12 +227,12 @@ async def coach(spec: dict, slug: str) -> dict:
 
 @workflows.activity()
 async def board_move(slug: str, source: str, target: str) -> dict:
-    return plan_board.move(GITHUB_TOKEN, TARGET_REPO, source, target, slug).to_dict()
+    return plan_board.move(_github_token(), _target_repo(), source, target, slug).to_dict()
 
 
 @workflows.activity()
 async def board_release(slug: str, column: str) -> dict:
-    return plan_board.claim(GITHUB_TOKEN, TARGET_REPO, column, slug, "").to_dict()
+    return plan_board.claim(_github_token(), _target_repo(), column, slug, "").to_dict()
 
 
 @workflows.activity()
@@ -246,12 +253,12 @@ async def write_memory(execution_id: str, kind: str, content: str) -> None:
 class OrchestratorWorkflow(workflows.InteractiveWorkflow):
     @workflows.workflow.entrypoint
     async def run(self, input: KitInput) -> workflows_mistralai.ChatAssistantWorkflowOutput:
-        await workflows_mistralai.send_assistant_message(
-            f"Kit session on `{TARGET_REPO}` — bootstrap in corso."
-        )
         memory = await bootstrap()
         execution_id = memory["session_id"]
         paths = _session_paths(execution_id)
+        await workflows_mistralai.send_assistant_message(
+            f"Kit session `{execution_id}` su `{memory['target_repo']}` — bootstrap in corso."
+        )
         if memory["profiler_ran"]:
             await workflows_mistralai.send_assistant_message(
                 "Profiler: scaffold `.mistral-kit/` e `plan/` creato nel repo."
@@ -323,7 +330,7 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
         )
 
         rounds = 0
-        while rounds < MAX_REVIEW_ROUNDS:
+        while rounds < memory["max_review_rounds"]:
             await implement_phase(spec, f"round {rounds + 1}", planned["slug"])
             implementation = {"implementation": "see repo"}
             await test_phase(spec, implementation, planned["slug"])
@@ -345,7 +352,7 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
         await write_memory(execution_id, "progress", f"closed: {planned['slug']}")
 
         closing = (
-            f"Card `{planned['slug']}` completata ({MAX_REVIEW_ROUNDS - rounds} round di review).\n"
+            f"Card `{planned['slug']}` completata ({memory['max_review_rounds'] - rounds} round di review).\n"
             f"Comprehension: {coaching['coach'][:400]}\n"
             f"Memoria di sessione: {paths['shard']}"
         )
