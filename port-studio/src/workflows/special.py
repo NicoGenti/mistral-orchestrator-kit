@@ -53,12 +53,19 @@ def _text_of(content: object) -> str:
     if isinstance(content, list):
         parts: list[str] = []
         for chunk in content:
-            if isinstance(chunk, dict):
-                text = chunk.get("text")
-                if isinstance(text, str) and text:
-                    parts.append(text)
-            elif isinstance(chunk, str):
+            if isinstance(chunk, str):
                 parts.append(chunk)
+                continue
+            if isinstance(chunk, dict):
+                chunk_type = chunk.get("type")
+                text = chunk.get("text")
+            else:
+                chunk_type = getattr(chunk, "type", None)
+                text = getattr(chunk, "text", None)
+            if chunk_type not in (None, "text"):
+                continue
+            if isinstance(text, str) and text:
+                parts.append(text)
         return "\n".join(parts)
     return str(content)
 
