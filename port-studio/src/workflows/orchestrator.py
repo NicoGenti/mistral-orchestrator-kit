@@ -48,7 +48,7 @@ def resolve_target_repo(requested: str | None) -> str:
 def _github_token() -> str:
     return (
         os.environ.get("kit_github_token")
-        or os.environ.get("kit_github_token")
+        or os.environ.get("KIT_GITHUB_TOKEN")
         or ""
     )
 
