@@ -8,9 +8,14 @@ target repository (.context/ and plan/).
 
 from __future__ import annotations
 
+import ast
+import difflib
+import fnmatch
 import json
 import os
+import re
 import uuid
+from pathlib import PurePosixPath
 
 import mistralai.workflows as workflows
 import mistralai.workflows.plugins.mistralai as workflows_mistralai
@@ -176,7 +181,10 @@ async def plan(spec: dict, findings: dict, target_repo: str) -> dict:
         "Turn the findings into a phased plan. Output ONLY the markdown body "
         "with these exact sections: Goal, Success Criteria, Scope, Safety, "
         "Inputs, Outputs, Test Plan, Verification, Edge Cases. Phases are "
-        "numbered `## Phase N` under Goal.\n\n"
+        "numbered `## Phase N` under Goal. In Scope list every allowed file "
+        "as one repository-relative path or simple glob per line, optionally "
+        "prefixed by '- '; do not use prose in Scope. Keep explanations in "
+        "other sections.\n\n"
         f"Task spec:\n{json.dumps(spec)}\n\nFindings:\n{findings['findings']}"
     )
     slug = spec.get("slug") or "plan-1"
@@ -206,21 +214,59 @@ async def board_new(
 
 @workflows.activity()
 async def implement_phase(
-    spec: dict, phase: str, slug: str, target_repo: str
+    spec: dict,
+    phase: str,
+    slug: str,
+    target_repo: str,
+    branch: str | None = None,
 ) -> dict:
     repo = _repo(target_repo)
-    developer = Specialist("developer-fixer", "TIER_CODE", repo)
-    card = repo.read(f"plan/in-progress/{slug}.md") or repo.read(f"plan/draft/{slug}.md")
-    result = developer.ask(
-        "Implement exactly this phase of the plan card. For every file you "
-        "create or change, output one fenced code block whose info string is "
-        "the file's full path from the repository root, like "
-        "````utils/temperature.py — and nothing else inside the block except "
-        "the complete file content. Use four backticks for the outer block and "
-        "preserve any nested fences. Never touch anything outside Scope.\n\n"
-        f"Phase: {phase}\n\nCard:\n{card}\n\nTask spec:\n{json.dumps(spec)}"
+    branch = branch or f"kit/{slug}"
+    card = _read_card(repo, slug)
+    patterns = _scope_patterns(card or "")
+    if not card or not patterns:
+        return {
+            "status": "error",
+            "error": "card Scope is missing or has no valid paths",
+            "implementation": "",
+            "branch": branch,
+        }
+    repo.ensure_branch(branch, base="main")
+    needs_listing = any(
+        any(char in pattern for char in "*?[") or pattern.endswith("/")
+        for pattern in patterns
     )
-    return {"implementation": result}
+    available = repo.list_files(ref=branch) if needs_listing else []
+    originals = {}
+    for pattern in patterns:
+        paths = (
+            [path for path in available if _path_in_scope(path, [pattern])]
+            if any(char in pattern for char in "*?[") or pattern.endswith("/")
+            else [pattern]
+        )
+        for path in paths:
+            content = repo.read(path, ref=branch)
+            if content is not None:
+                originals[path] = content
+    developer = Specialist("developer-fixer", "TIER_CODE", repo)
+    result = developer.ask(
+        "Implement exactly this phase on the kit branch. Produce minimal, "
+        "targeted edits and touch only files matching Scope. Complete file "
+        "content is only the transport format: preserve every unrelated line, "
+        "do not reformat, and never rewrite an existing file wholesale. The "
+        "reviewer will compare Original with Changed and reject unjustified "
+        "integral rewrites. Only when the card explicitly requires an integral "
+        "rewrite, add `Rewrite-Justification: <path>: <reason>` before its "
+        "block. Do not output .context/ or plan/ files; the orchestrator owns "
+        "them. For every changed file, output one fenced code block whose info "
+        "string is its full repository-relative path, like "
+        "````utils/temperature.py — with complete file content inside. Use "
+        "four backticks for the outer block and preserve nested fences.\n\n"
+        f"Branch: {branch}\nScope patterns:\n" + "\n".join(patterns)
+        + "\n\nOriginal in-scope files:\n" + json.dumps(originals)
+        + f"\n\nPhase: {phase}\n\nCard:\n{card}\n\nTask spec:\n{json.dumps(spec)}"
+    )
+    return {"implementation": result, "branch": branch}
 
 
 def _parse_code_blocks(text: str) -> list[dict]:
@@ -268,37 +314,190 @@ def _parse_code_blocks(text: str) -> list[dict]:
     return blocks
 
 
+def _card_section(card: str, section: str) -> str:
+    match = re.search(
+        rf"^##\s+{re.escape(section)}\s*\n(.*?)(?=^##\s+|\Z)",
+        card or "",
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    return match.group(1).strip() if match else ""
+
+
+def _scope_patterns(card: str) -> list[str]:
+    """Read one repo-relative path or simple glob per Scope line."""
+    patterns = []
+    for raw in _card_section(card, "Scope").splitlines():
+        line = raw.strip()
+        if line.startswith("###"):
+            break
+        line = re.sub(r"^[-*]\s+", "", line).strip().strip("`")
+        if not line or line.startswith("#") or any(c.isspace() for c in line):
+            continue
+        patterns.append(line)
+    return patterns
+
+
+def _is_main_only_path(path: str) -> bool:
+    return any(path == root or path.startswith(f"{root}/") for root in (".context", "plan"))
+
+
+def _path_in_scope(path: str, patterns: list[str]) -> bool:
+    return any(
+        path.startswith(pattern) if pattern.endswith("/")
+        else fnmatch.fnmatchcase(path, pattern)
+        for pattern in patterns
+    )
+
+
+def _read_card(repo: Repo, slug: str) -> str | None:
+    return repo.read(f"plan/in-progress/{slug}.md", ref="main") or repo.read(
+        f"plan/draft/{slug}.md", ref="main"
+    )
+
+
+def _safe_output_path(path: str) -> bool:
+    return bool(
+        path
+        and not path.startswith(("/", "\\"))
+        and "\\" not in path
+        and ".." not in PurePosixPath(path).parts
+        and path != "."
+    )
+
+
 @workflows.activity()
 async def apply_files(
-    spec: dict, outputs: list[dict], message: str, target_repo: str
+    spec: dict,
+    outputs: list[dict],
+    message: str,
+    target_repo: str,
+    branch: str | None = None,
 ) -> dict:
-    """Materialize fenced-block files into the repository."""
+    """Validate every output against Scope, then write to the kit branch."""
     repo = _repo(target_repo)
-    written = []
+    slug = str(spec.get("slug") or "")
+    branch = branch or (f"kit/{slug}" if slug else "")
+    card = _read_card(repo, slug) if slug else None
+    patterns = _scope_patterns(card or "")
+    validated = []
     for block in outputs:
         path = block["path"]
-        if ".." in path or path.startswith("/"):
+        if not _safe_output_path(path):
             return {"status": "error", "error": f"refusing unsafe path: {path}"}
-        repo.write(path, block["content"], message)
+        main_only = _is_main_only_path(path)
+        if not main_only:
+            if not branch.startswith("kit/"):
+                return {
+                    "status": "error",
+                    "error": "implementation files require a kit/<slug> branch",
+                }
+            if not patterns:
+                return {
+                    "status": "error",
+                    "error": "card Scope is missing or has no valid paths",
+                }
+            if not _path_in_scope(path, patterns):
+                return {
+                    "status": "error",
+                    "error": f"path outside Scope: {path}",
+                }
+        validated.append((path, block["content"], main_only))
+
+    written = []
+    for path, content, main_only in validated:
+        repo.write(path, content, message, branch="main" if main_only else branch)
         written.append(path)
     return {"status": "ok", "written": written}
 
 
 @workflows.activity()
 async def test_phase(
-    spec: dict, implementation: dict, slug: str, target_repo: str
+    spec: dict,
+    implementation: dict,
+    slug: str,
+    target_repo: str,
+    branch: str | None = None,
 ) -> dict:
-    tester = Specialist("test-engineer", "TIER_CODE", _repo(target_repo))
+    repo = _repo(target_repo)
+    branch = branch or f"kit/{slug}"
+    card = _read_card(repo, slug)
+    tester = Specialist("test-engineer", "TIER_CODE", repo)
     tests = tester.ask(
-        "Write the tests for this implementation as instructed by the card's "
-        "Test Plan, and state the exact verification command. Every test file "
-        "is one fenced code block whose info string is its full path, like "
+        "Write only the tests instructed by the card's Test Plan and Scope on "
+        f"branch {branch}. Produce minimal edits, preserve unrelated content, "
+        "and state the exact verification command. Every test file is one "
+        "fenced code block whose info string is its full path, like "
         "````tests/test_temperature.py — complete file content inside. Use four "
-        "backticks for the outer block and preserve any nested fences.\n\nCard:\n"
-        f"{_repo(target_repo).read(f'plan/in-progress/{slug}.md')}\n\n"
-        f"Implementation:\n{implementation['implementation']}"
+        "backticks for the outer block and preserve nested fences. Do not "
+        "output .context/ or plan/ files.\n\nCard:\n"
+        f"{card}\n\nImplementation:\n{implementation['implementation']}"
     )
-    return {"tests": tests}
+    return {"tests": tests, "branch": branch}
+
+
+def _is_integral_rewrite(change: dict) -> bool:
+    original = change.get("original")
+    content = change.get("content")
+    if original is None or content is None or original == content:
+        return False
+    old_lines = original.splitlines()
+    new_lines = content.splitlines()
+    if max(len(old_lines), len(new_lines)) < 20:
+        return False
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    unchanged = sum(block.size for block in matcher.get_matching_blocks())
+    return unchanged / max(len(old_lines), len(new_lines)) <= 0.2
+
+
+def _has_rewrite_justification(path: str, context: str) -> bool:
+    return bool(re.search(
+        rf"^Rewrite-Justification:\s*{re.escape(path)}\s*:\s*\S+",
+        context or "",
+        flags=re.IGNORECASE | re.MULTILINE,
+    ))
+
+
+def _pr_changes_error(card: str, changes: list[dict], context: str) -> str | None:
+    if not changes:
+        return "no changed files in the PR diff"
+    patterns = _scope_patterns(card)
+    if not patterns:
+        return "card Scope is missing or has no valid paths"
+    for change in changes:
+        path = change["path"]
+        previous_path = change.get("previous_path") or path
+        if _is_main_only_path(path) or _is_main_only_path(previous_path):
+            return f"main-only path in PR diff: {path}"
+        if not _path_in_scope(path, patterns) or not _path_in_scope(previous_path, patterns):
+            return f"path outside Scope: {path}"
+        if change.get("status") != "removed" and change.get("content") is None:
+            return f"missing changed file in branch: {path}"
+        if _is_integral_rewrite(change) and not _has_rewrite_justification(path, context):
+            return f"unjustified integral rewrite: {path}"
+        content = change.get("content")
+        if content and path.endswith(".py"):
+            try:
+                ast.parse(content)
+            except SyntaxError as exc:
+                return f"Python syntax error in {path}:{exc.lineno}: {exc.msg}"
+    return None
+
+
+def _verdict_approved(text: str | None) -> bool:
+    """First VERDICT wins; missing or ambiguous output never approves."""
+    match = re.search(r"VERDICT:\s*(APPROVED|REJECTED)", text or "", re.IGNORECASE)
+    return bool(match and match.group(1).upper() == "APPROVED")
+
+
+def _format_pr_changes(changes: list[dict]) -> str:
+    return "\n\n".join(
+        f"### {change['path']}\n"
+        f"Status: {change.get('status', 'modified')}\n\n"
+        f"Original (main):\n{change.get('original') or ''}\n\n"
+        f"Changed (kit branch):\n{change.get('content') or ''}\n\n"
+        f"Diff:\n{change.get('patch') or ''}"
+        for change in changes
+    )
 
 
 @workflows.activity()
@@ -308,85 +507,74 @@ async def review(
     security_sensitive: bool,
     paths: list[str],
     target_repo: str,
+    branch: str | None = None,
+    implementation: str = "",
 ) -> dict:
+    """Review the actual PR diff; the supplied paths are not authoritative."""
     repo = _repo(target_repo)
-    card = repo.read(f"plan/in-progress/{slug}.md")
+    branch = branch or f"kit/{slug}"
+    card = _read_card(repo, slug)
     lowered = (card or "").lower()
     if not card or all(
         section not in lowered
         for section in ("goal", "success criteria", "scope", "test plan")
     ):
         return {
-            "review": "VERDICT: REJECTED — plan card is empty or lacks its required sections",
+            "review": "VERDICT: REJECTED - plan card is empty or lacks its required sections",
             "security_review": None,
             "approved": False,
+            "head_sha": None,
+            "pr_number": None,
         }
 
-    import ast
+    diff = repo.pull_request_diff(branch, base="main")
+    metadata = {"head_sha": diff.get("head_sha"), "pr_number": diff.get("number")}
 
-    changed_files = []
-    missing = []
-    for path in paths:
-        content = repo.read(path)
-        if content is None:
-            missing.append(path)
-        else:
-            if path.endswith(".py"):
-                try:
-                    ast.parse(content)
-                except SyntaxError as exc:
-                    return {
-                        "review": (
-                            f"VERDICT: REJECTED — Python syntax error in "
-                            f"{path}:{exc.lineno}: {exc.msg}"
-                        ),
-                        "security_review": None,
-                        "approved": False,
-                    }
-            changed_files.append(f"### {path}\n\n{content}")
-    if not paths or missing:
-        reason = (
-            "no changed files supplied"
-            if not paths
-            else "missing changed files: " + ", ".join(missing)
-        )
+    def rejected(reason: str) -> dict:
         return {
-            "review": f"VERDICT: REJECTED — {reason}",
+            "review": f"VERDICT: REJECTED - {reason}",
             "security_review": None,
             "approved": False,
+            **metadata,
         }
 
-    file_context = "\n\n".join(changed_files)
+    changes = diff["files"]
+    reason = _pr_changes_error(card, changes, implementation)
+    if reason:
+        return rejected(reason)
+
+    file_context = _format_pr_changes(changes)
     reviewer = Specialist("code-reviewer", "TIER_REVIEW", repo)
-    review = reviewer.ask(
-        "Review the actual changed files against the card's Success "
-        "Criteria. The contents below were read from the repository after "
-        "the writes; cite file:line for findings. Assess the supplied code, "
-        "do not reject solely because commands cannot be executed, and "
-        "separate unverified checks from concrete findings. Reply with "
-        "`VERDICT: APPROVED` or `VERDICT: REJECTED` followed by findings, "
-        "one per line.\n\nCard:\n"
+    verdict = reviewer.ask(
+        "Review the actual PR diff against main and the card's Success "
+        "Criteria. Compare Original with Changed, enforce Scope and minimal "
+        "diffs, and reject every unjustified integral rewrite. Cite file:line "
+        "for findings. Separate unverified checks from concrete findings. "
+        "Reply with `VERDICT: APPROVED` or `VERDICT: REJECTED` followed by "
+        "findings, one per line.\n\nCard:\n"
         + str(card)
-        + "\n\nChanged files:\n\n"
+        + "\n\nPR diff:\n\n"
         + file_context
+        + "\n\nImplementation context:\n"
+        + implementation
     )
     security_review = None
     if security_sensitive:
         guard = Specialist("security", "TIER_REASONING", repo)
         security_review = guard.ask(
-            "Security review of these actual changed files and card: "
-            "vulnerabilities, threat model gaps, hardening. "
-            "`VERDICT: APPROVED` or `VERDICT: REJECTED` with findings."
-            "\n\nCard:\n"
+            "Security review of this actual PR diff and card: vulnerabilities, "
+            "threat model gaps, hardening. `VERDICT: APPROVED` or "
+            "`VERDICT: REJECTED` with findings.\n\nCard:\n"
             + str(card)
-            + "\n\nChanged files:\n\n"
+            + "\n\nPR diff:\n\n"
             + file_context
         )
     return {
-        "review": review,
+        "review": verdict,
         "security_review": security_review,
-        "approved": "VERDICT: APPROVED" in review
-        and (security_review is None or "VERDICT: APPROVED" in security_review),
+        "approved": _verdict_approved(verdict)
+        and (security_review is None or _verdict_approved(security_review)),
+        **metadata,
     }
 
 
@@ -397,47 +585,103 @@ async def auto_approve(
     paths: list[str],
     verdicts: list[str],
     target_repo: str,
+    branch: str | None = None,
+    ci: dict | None = None,
+    implementation: str = "",
 ) -> dict:
-    """Final approval gate: a code-review agent arbitrates the strict rounds.
-
-    When every strict review round was rejected, the code-reviewer re-assesses
-    the actual changed files against the card and auto-approves when the
-    findings are minor, cosmetic, unverified or already addressed. No human
-    approval is required to close the card.
-    """
+    """Arbitrate minor findings only after scope, rewrite and CI gates pass."""
     repo = _repo(target_repo)
-    card = repo.read(f"plan/in-progress/{slug}.md")
-    if not card or not paths:
+    branch = branch or f"kit/{slug}"
+    card = _read_card(repo, slug)
+    diff = repo.pull_request_diff(branch, base="main")
+    metadata = {"head_sha": diff.get("head_sha"), "pr_number": diff.get("number")}
+
+    def rejected(reason: str) -> dict:
         return {
-            "review": "VERDICT: REJECTED — card or changed files unavailable",
+            "review": f"VERDICT: REJECTED - {reason}",
             "approved": False,
+            **metadata,
         }
-    changed_files = []
-    for path in paths:
-        content = repo.read(path)
-        if content is not None:
-            changed_files.append(f"### {path}\n\n{content}")
+
+    reason = _pr_changes_error(card or "", diff["files"], implementation)
+    if reason:
+        return rejected(reason)
+    if not ci or ci.get("state") != "success":
+        state = ci.get("state") if ci else "missing"
+        return rejected(f"CI is not green on {branch}: {state}")
+    if ci.get("sha") != diff.get("head_sha"):
+        return rejected("CI head does not match the PR head")
+
     reviewer = Specialist("code-reviewer", "TIER_REVIEW", repo)
     verdict = reviewer.ask(
-        "You are the final approval gate: the strict review rounds below "
-        "were all rejected. Re-assess the actual changed files against the "
-        "card's Success Criteria and the rejection findings. Auto-approve "
-        "with `VERDICT: APPROVED` when the findings are minor, cosmetic, "
-        "unverified or already addressed; reject with `VERDICT: REJECTED` "
-        "only for concrete blocking defects: broken behavior, security "
-        "issues or unmet Success Criteria. Reply with `VERDICT: APPROVED` "
-        "or `VERDICT: REJECTED` followed by findings, one per line."
+        "You are the final approval gate after strict review rejections. "
+        "The Scope, minimal-diff and CI gates have already passed; never "
+        "override them. Re-assess the actual PR diff against the card and "
+        "auto-approve only minor, cosmetic, unverified or addressed findings. "
+        "Reject concrete blocking defects. Reply with `VERDICT: APPROVED` or "
+        "`VERDICT: REJECTED` followed by findings, one per line."
         "\n\nCard:\n"
         + str(card)
-        + "\n\nChanged files:\n\n"
-        + "\n\n".join(changed_files)
+        + "\n\nPR diff:\n\n"
+        + _format_pr_changes(diff["files"])
+        + "\n\nImplementation context:\n"
+        + implementation
+        + f"\n\nCI state: {ci['state']}\nCI head: {ci.get('sha')}"
         + "\n\nStrict review rounds:\n"
         + "\n".join(f"- {v}" for v in verdicts)
     )
     return {
         "review": verdict,
-        "approved": "VERDICT: APPROVED" in verdict,
+        "approved": _verdict_approved(verdict),
+        **metadata,
     }
+
+
+@workflows.activity()
+async def open_pull_request(slug: str, branch: str, target_repo: str) -> dict:
+    repo = _repo(target_repo)
+    card = _read_card(repo, slug)
+    if not card:
+        return {"status": "error", "error": f"card not found for {slug}"}
+    goal_lines = _card_section(card, "Goal").splitlines()
+    goal = goal_lines[0].strip() if goal_lines else slug
+    title = f"kit: {goal}"[:130]
+    pull = repo.open_pull_request(branch, title, card, base="main")
+    return {
+        "status": "ok",
+        "number": pull.number,
+        "head_sha": pull.head.sha,
+        "url": getattr(pull, "html_url", None),
+    }
+
+
+@workflows.activity()
+async def merge_pull_request(
+    slug: str,
+    branch: str,
+    target_repo: str,
+    approved: bool,
+    reviewed_sha: str | None,
+    ci: dict,
+) -> dict:
+    if not approved:
+        return {"status": "error", "error": "merge requires an approved review"}
+    if ci.get("state") != "success":
+        return {"status": "error", "error": "merge requires green CI"}
+    if not reviewed_sha or reviewed_sha != ci.get("sha"):
+        return {"status": "error", "error": "review and CI heads do not match"}
+    try:
+        result = _repo(target_repo).merge_pull_request(
+            branch, expected_sha=reviewed_sha, base="main"
+        )
+    except ValueError as exc:
+        return {"status": "error", "error": str(exc)}
+    if not result["merged"]:
+        return {
+            "status": "error",
+            "error": result.get("message") or "PR merge failed",
+        }
+    return {"status": "ok", **result}
 
 
 @workflows.activity()
@@ -480,9 +724,9 @@ async def write_memory(
 
 
 @workflows.activity()
-async def ci_status(target_repo: str) -> dict:
-    """Read the CI state of the target repo's head commit."""
-    return _repo(target_repo).ci_status()
+async def ci_status(target_repo: str, branch: str = "main") -> dict:
+    """Read the CI state of the requested branch head, not only main."""
+    return _repo(target_repo).ci_status(branch=branch)
 
 
 @workflows.workflow.define(name="mistral-orchestrator")
@@ -572,55 +816,102 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
             f"Card `{planned['slug']}` creata e claimed. Phases: {moved}"
         )
 
-        rounds = 0
-        written_files = []
+        branch = f"kit/{planned['slug']}"
+        written_files: list[str] = []
         review_verdicts: list[str] = []
+        implementation_context = ""
+        feedback = ""
+        last_reason = ""
         approved = False
+        reviewed_sha = None
+        ci: dict | None = None
+        rounds = 0
         while rounds < memory["max_review_rounds"]:
+            rounds += 1
+            phase = f"round {rounds}" + (f"\n{feedback}" if feedback else "")
             implementation = await implement_phase(
-                spec, f"round {rounds + 1}", planned["slug"], target_repo
+                spec, phase, planned["slug"], target_repo, branch=branch
             )
+            if implementation.get("status") == "error":
+                return workflows_mistralai.ChatAssistantWorkflowOutput(
+                    content=[workflows_mistralai.TextOutput(
+                        text=f"Implement error: {implementation['error']}"
+                    )]
+                )
+            implementation_context += implementation["implementation"] + "\n"
             impl_files = _parse_code_blocks(implementation["implementation"])
             if impl_files:
                 applied = await apply_files(
                     spec,
                     impl_files,
-                    f"kit: implement {planned['slug']} round {rounds + 1}",
+                    f"kit: implement {planned['slug']} round {rounds}",
                     target_repo,
+                    branch=branch,
                 )
                 if applied.get("status") == "error":
-                    return workflows_mistralai.ChatAssistantWorkflowOutput(
-                        content=[workflows_mistralai.TextOutput(
-                            text=f"Apply error: {applied['error']}"
-                        )]
+                    feedback = (
+                        f"Apply rejected: {applied['error']}\n"
+                        "Output only in-Scope paths with minimal edits."
                     )
+                    last_reason = f"apply: {applied['error']}"
+                    await write_memory(
+                        execution_id,
+                        "issues",
+                        f"apply round {rounds}: {applied['error']}",
+                        target_repo,
+                    )
+                    await workflows_mistralai.send_assistant_message(
+                        f"Apply round {rounds} rifiutato: {applied['error']}"
+                    )
+                    continue
                 written_files.extend(
                     path for path in applied["written"] if path not in written_files
                 )
                 await workflows_mistralai.send_assistant_message(
-                    f"Implementate {len(applied['written'])} file: {', '.join(applied['written'])}"
+                    f"Implementati {len(applied['written'])} file su `{branch}`: "
+                    f"{', '.join(applied['written'])}"
                 )
             tested = await test_phase(
-                spec, implementation, planned["slug"], target_repo
+                spec, implementation, planned["slug"], target_repo, branch=branch
             )
+            implementation_context += tested["tests"] + "\n"
             test_files = _parse_code_blocks(tested["tests"])
             if test_files:
                 applied_tests = await apply_files(
                     spec,
                     test_files,
-                    f"kit: tests {planned['slug']} round {rounds + 1}",
+                    f"kit: tests {planned['slug']} round {rounds}",
                     target_repo,
+                    branch=branch,
                 )
                 if applied_tests.get("status") == "error":
-                    return workflows_mistralai.ChatAssistantWorkflowOutput(
-                        content=[workflows_mistralai.TextOutput(
-                            text=f"Apply error: {applied_tests['error']}"
-                        )]
+                    feedback = (
+                        f"Apply rejected: {applied_tests['error']}\n"
+                        "Output only in-Scope paths with minimal edits."
                     )
+                    last_reason = f"apply tests: {applied_tests['error']}"
+                    await write_memory(
+                        execution_id,
+                        "issues",
+                        f"apply tests round {rounds}: {applied_tests['error']}",
+                        target_repo,
+                    )
+                    await workflows_mistralai.send_assistant_message(
+                        f"Apply test round {rounds} rifiutato: "
+                        f"{applied_tests['error']}"
+                    )
+                    continue
                 written_files.extend(
                     path
                     for path in applied_tests["written"]
                     if path not in written_files
+                )
+            pull = await open_pull_request(planned["slug"], branch, target_repo)
+            if pull.get("status") == "error":
+                return workflows_mistralai.ChatAssistantWorkflowOutput(
+                    content=[workflows_mistralai.TextOutput(
+                        text=f"PR error: {pull['error']}"
+                    )]
                 )
             verdict = await review(
                 spec,
@@ -628,75 +919,130 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
                 spec["security_sensitive"],
                 written_files,
                 target_repo,
+                branch=branch,
+                implementation=implementation_context,
             )
             review_verdicts.append(verdict["review"])
-            if verdict["approved"]:
+            ci = await ci_status(target_repo, branch=branch)
+            await workflows_mistralai.send_assistant_message(
+                f"CI su `{branch}` di `{target_repo}`: {ci['state']}"
+                + (
+                    f" (failed: {', '.join(ci['failed'])})"
+                    if ci.get("failed")
+                    else ""
+                )
+            )
+            head_sha = verdict.get("head_sha")
+            if (
+                verdict["approved"]
+                and ci["state"] == "success"
+                and head_sha
+                and head_sha == ci.get("sha")
+            ):
                 approved = True
+                reviewed_sha = head_sha
                 break
-            rounds += 1
+            last_reason = (
+                f"review approved={verdict['approved']}, CI {ci['state']}"
+                + (f" ({', '.join(ci['failed'])})" if ci.get("failed") else "")
+            )
+            feedback = (
+                f"Review: {verdict['review'][:1500]}\n"
+                f"CI on {branch}: {ci['state']} {ci.get('failed')}\n"
+                "Fix these findings on the same branch with minimal in-Scope "
+                "edits. Never write to main."
+            )
             await write_memory(
-                execution_id, "issues", f"review round {rounds}: rejected", target_repo
+                execution_id,
+                "issues",
+                f"round {rounds}: approved={verdict['approved']} "
+                f"ci={ci['state']}",
+                target_repo,
             )
             await workflows_mistralai.send_assistant_message(
-                f"Review round {rounds} rifiutata:\n{verdict['review'][:1200]}"
+                f"Round {rounds} non superato su `{branch}`:\n"
+                f"{verdict['review'][:1200]}"
             )
 
-        if not approved:
+        if not approved and ci and ci.get("state") == "success":
             auto = await auto_approve(
                 spec,
                 planned["slug"],
                 written_files,
                 review_verdicts,
                 target_repo,
+                branch=branch,
+                ci=ci,
+                implementation=implementation_context,
             )
-            if not auto["approved"]:
+            if (
+                auto["approved"]
+                and auto.get("head_sha")
+                and auto.get("head_sha") == ci.get("sha")
+            ):
+                approved = True
+                reviewed_sha = auto["head_sha"]
                 await write_memory(
                     execution_id,
-                    "issues",
-                    f"auto-approve rejected: {planned['slug']}",
+                    "decisions",
+                    f"auto-approved by code-review: {planned['slug']}",
                     target_repo,
                 )
-                return workflows_mistralai.ChatAssistantWorkflowOutput(
-                    content=[workflows_mistralai.TextOutput(
-                        text=(
-                            f"Card `{planned['slug']}` non completata: review non "
-                            f"approvata dopo {rounds} round e auto-approvazione "
-                            f"da code-review rifiutata. Resta in "
-                            f"`plan/in-progress/{planned['slug']}.md`."
-                        )
-                    )]
+                await workflows_mistralai.send_assistant_message(
+                    "Auto-approvazione da code-review per "
+                    f"`{planned['slug']}`:\n{auto['review'][:1200]}"
                 )
-            approved = True
+
+        if not approved:
             await write_memory(
                 execution_id,
-                "decisions",
-                f"auto-approved by code-review: {planned['slug']}",
+                "issues",
+                f"no merge, gates not green: {planned['slug']}",
                 target_repo,
             )
-            await workflows_mistralai.send_assistant_message(
-                "Auto-approvazione da code-review per "
-                f"`{planned['slug']}`:\n{auto['review'][:1200]}"
-            )
-
-        ci = await ci_status(target_repo)
-        await workflows_mistralai.send_assistant_message(
-            f"CI su \`{target_repo}\`: {ci['state']}"
-            + (f" — {', '.join(ci['failed'])}" if ci.get("failed") else "")
-        )
-        if ci["state"] not in ("success", "none"):
-            await write_memory(
-                execution_id, "issues", f"ci: {ci['state']}", target_repo
-            )
+            state = ci.get("state") if ci else "missing"
+            detail = f" Ultimo esito: {last_reason}." if last_reason else ""
             return workflows_mistralai.ChatAssistantWorkflowOutput(
                 content=[workflows_mistralai.TextOutput(
                     text=(
-                        f"Card \`{planned['slug']}\` non completata: CI "
-                        f"{ci['state']}. Verifica i check su \`{target_repo}\` "
-                        f"e rilancia il workflow."
+                        f"Card `{planned['slug']}` non completata: nessun merge "
+                        f"su main. Dopo {rounds} round review e CI non sono "
+                        f"verdi (CI: {state}).{detail} La card resta in "
+                        f"`plan/in-progress/{planned['slug']}.md` e il lavoro "
+                        f"resta sul branch `{branch}`."
                     )
                 )]
             )
 
+        merged = await merge_pull_request(
+            planned["slug"],
+            branch,
+            target_repo,
+            approved=True,
+            reviewed_sha=reviewed_sha,
+            ci=ci,
+        )
+        if merged.get("status") == "error":
+            await write_memory(
+                execution_id,
+                "issues",
+                f"merge refused: {planned['slug']}: {merged['error']}",
+                target_repo,
+            )
+            return workflows_mistralai.ChatAssistantWorkflowOutput(
+                content=[workflows_mistralai.TextOutput(
+                    text=(
+                        f"Card `{planned['slug']}` non completata: merge "
+                        f"rifiutato ({merged['error']}). Main intatto, card in "
+                        f"`plan/in-progress/{planned['slug']}.md`, lavoro sul "
+                        f"branch `{branch}`."
+                    )
+                )]
+            )
+
+        await workflows_mistralai.send_assistant_message(
+            f"PR #{merged['number']} mergiata su main: {merged.get('sha')}"
+        )
         await board_move(planned["slug"], "in-progress", "qa", target_repo)
         await board_move(planned["slug"], "qa", "complete", target_repo)
         coaching = await coach(spec, planned["slug"], target_repo)
@@ -706,7 +1052,8 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
         )
 
         closing = (
-            f"Card `{planned['slug']}` completata ({rounds + 1} round di review).\n"
+            f"Card `{planned['slug']}` completata ({rounds} round, PR "
+            f"#{merged['number']} mergiata su main).\n"
             f"Comprehension: {coaching['coach'][:400]}\n"
             f"Memoria di sessione: {paths['shard']}"
         )

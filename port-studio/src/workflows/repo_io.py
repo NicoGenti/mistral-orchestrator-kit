@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import difflib
+
 _CI_FAILING_CONCLUSIONS = {
     "failure", "timed_out", "cancelled", "action_required", "stale",
 }
@@ -30,11 +32,11 @@ class Repo:
         self._repo = Github(token).get_repo(name)
         self.name = name
 
-    def read(self, path: str) -> str | None:
+    def read(self, path: str, ref: str = "main") -> str | None:
         from github.GithubException import GithubException  # type: ignore
 
         try:
-            return self._repo.get_contents(path).decoded_content.decode("utf-8")
+            return self._repo.get_contents(path, ref=ref).decoded_content.decode("utf-8")
         except GithubException as exc:
             if exc.status == 404:
                 return None
@@ -51,29 +53,139 @@ class Repo:
             raise
         return [f.path for f in (files or [])]
 
-    def write(self, path: str, content: str, message: str) -> None:
+    def _ref_sha(self, ref: str) -> str:
+        """Resolve a branch or tag name to its head commit SHA.
+
+        The commits endpoint takes the ref as a query parameter, so names
+        containing slashes (kit/<slug>) do not depend on URL path quoting.
+        """
         from github.GithubException import GithubException  # type: ignore
 
         try:
-            existing = self._repo.get_contents(path)
+            page = self._repo.get_commits(sha=ref).get_page(0)
+        except GithubException as exc:
+            if exc.status in (404, 422):
+                raise ValueError(f"unknown ref: {ref}") from exc
+            raise
+        if not page:
+            raise ValueError(f"unknown ref: {ref}")
+        return page[0].sha
+
+    def list_files(self, ref: str = "main") -> list[str]:
+        tree = self._repo.get_git_tree(self._ref_sha(ref), recursive=True)
+        return [item.path for item in tree.tree if item.type == "blob"]
+
+    def write(
+        self, path: str, content: str, message: str, branch: str = "main"
+    ) -> None:
+        from github.GithubException import GithubException  # type: ignore
+
+        try:
+            existing = self._repo.get_contents(path, ref=branch)
             self._repo.update_file(
-                path, message, content, existing.sha, branch="main"
+                path, message, content, existing.sha, branch=branch
             )
         except GithubException as exc:
             if exc.status == 404:
-                self._repo.create_file(path, message, content, branch="main")
+                self._repo.create_file(path, message, content, branch=branch)
             else:
                 raise
 
-    def append(self, path: str, line: str, message: str) -> None:
-        current = self.read(path) or ""
-        self.write(path, current + line + "\n", message)
+    def append(
+        self, path: str, line: str, message: str, branch: str = "main"
+    ) -> None:
+        current = self.read(path, ref=branch) or ""
+        self.write(path, current + line + "\n", message, branch=branch)
 
-    def ci_status(self, timeout_seconds: int = 600, interval_seconds: int = 15) -> dict:
-        """Return CI state for the head commit: success, failure, none or timeout."""
+    def ensure_branch(self, branch: str, base: str = "main") -> str:
+        try:
+            return self._ref_sha(branch)
+        except ValueError:
+            pass
+        base_sha = self._ref_sha(base)
+        self._repo.create_git_ref(f"refs/heads/{branch}", base_sha)
+        return base_sha
+
+    def _find_pull(self, branch: str, base: str = "main"):
+        return next(
+            (
+                pr
+                for pr in self._repo.get_pulls(state="open", base=base)
+                if pr.head.ref == branch
+            ),
+            None,
+        )
+
+    def open_pull_request(
+        self, branch: str, title: str, body: str, base: str = "main"
+    ):
+        pull = self._find_pull(branch, base)
+        if pull is not None:
+            return pull
+        return self._repo.create_pull(
+            title=title, body=body, head=branch, base=base
+        )
+
+    def pull_request_diff(self, branch: str, base: str = "main") -> dict:
+        pull = self._find_pull(branch, base)
+        if pull is None:
+            return {"number": None, "head_sha": None, "files": []}
+        files = []
+        for changed in pull.get_files():
+            path = changed.filename
+            previous_path = getattr(changed, "previous_filename", None) or path
+            original = self.read(previous_path, ref=base)
+            content = self.read(path, ref=branch)
+            patch = getattr(changed, "patch", None) or "".join(
+                difflib.unified_diff(
+                    (original or "").splitlines(keepends=True),
+                    (content or "").splitlines(keepends=True),
+                    fromfile=f"a/{previous_path}",
+                    tofile=f"b/{path}",
+                )
+            )
+            files.append({
+                "path": path,
+                "previous_path": previous_path,
+                "status": getattr(changed, "status", "modified"),
+                "original": original,
+                "content": content,
+                "patch": patch,
+            })
+        return {
+            "number": pull.number,
+            "head_sha": pull.head.sha,
+            "files": files,
+        }
+
+    def merge_pull_request(
+        self, branch: str, expected_sha: str, base: str = "main"
+    ) -> dict:
+        pull = self._find_pull(branch, base)
+        if pull is None:
+            raise ValueError(f"no open PR for {branch}")
+        if pull.head.sha != expected_sha:
+            raise ValueError(
+                f"PR head {pull.head.sha} does not match expected {expected_sha}"
+            )
+        result = pull.merge()
+        return {
+            "merged": bool(result.merged),
+            "sha": result.sha,
+            "message": result.message,
+            "number": pull.number,
+        }
+
+    def ci_status(
+        self,
+        timeout_seconds: int = 600,
+        interval_seconds: int = 15,
+        branch: str = "main",
+    ) -> dict:
+        """Return CI state for the requested branch head."""
         import time
 
-        sha = self._repo.get_branch("main").commit.sha
+        sha = self._ref_sha(branch)
         deadline = time.monotonic() + timeout_seconds
         while True:
             runs = list(self._repo.get_commit(sha).get_check_runs())
