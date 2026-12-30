@@ -117,7 +117,8 @@ async def bootstrap(target_repo: str | None) -> dict:
         repo.write(".mistral-kit/PROJECT-PROFILE.md", findings, "kit: profiler scaffold")
         for col in ("draft", "in-progress", "qa", "complete"):
             repo.write(f"plan/{col}/.gitkeep", "", f"kit: scaffold {col}")
-        repo.write("plan/README.md", "# Plan Board\n", "kit: scaffold board")
+        repo.write("plan/README.md", "# Plan Board
+", "kit: scaffold board")
         profiler_ran = True
     return {
         "session_id": uuid.uuid4().hex[:16],
@@ -137,17 +138,29 @@ async def intake(request: str, memory: dict) -> dict:
     router = Specialist("orchestrator", "TIER_ROUTER")
     prompt = (
         "You are the intake of an orchestrator kit. Given the request, the "
-        "repository profile and the session memory, decide:\n"
+        "repository profile and the session memory, decide:
+"
         "1. is_ambiguous: is any of goal, scope, affected files, constraints "
-        "missing AND not inferable from the context below?\n"
+        "missing AND not inferable from the context below?
+"
         "2. restatement: if ambiguous, restate the request as an explicit spec "
-        "(one short paragraph), else empty string.\n"
+        "(one short paragraph), else empty string.
+"
         "3. triage: NONE (at most one file, no plan), LIGHT (bounded, no plan "
-        "card), DEEP (security-sensitive, cross-module or multi-phase).\n"
-        "4. security_sensitive: does it touch auth, crypto, input handling or secrets?\n"
-        "Reply as JSON: {\"is_ambiguous\": bool, \"restatement\": str, "
-        "\"triage\": \"NONE|LIGHT|DEEP\", \"security_sensitive\": bool}\n\n"
-        f"Request: {request}\n\nProfile:\n{memory.get('profile')}\n\n"
+        "card), DEEP (security-sensitive, cross-module or multi-phase).
+"
+        "4. security_sensitive: does it touch auth, crypto, input handling or secrets?
+"
+        "Reply as JSON: {"is_ambiguous": bool, "restatement": str, "
+        ""triage": "NONE|LIGHT|DEEP", "security_sensitive": bool}
+
+"
+        f"Request: {request}
+
+Profile:
+{memory.get('profile')}
+
+"
         f"Memory: {memory.get('legacy_progress')} {memory.get('legacy_decisions')}"
     )
     decision = router.ask(prompt, json_mode=True)
@@ -162,7 +175,13 @@ async def explore(spec: dict, target_repo: str) -> dict:
     repo_map = repo.read(".context/repo-map.md")
     findings = explorer.ask(
         f"Explore the repository {target_repo} at depth 'medium' for this task "
-        f"spec. Repo map:\n{repo_map}\n\nTask spec:\n{json.dumps(spec)}\n\n"
+        f"spec. Repo map:
+{repo_map}
+
+Task spec:
+{json.dumps(spec)}
+
+"
         "Report findings as one line per item: `path — finding`."
     )
     return {"findings": findings}
@@ -176,8 +195,14 @@ async def plan(spec: dict, findings: dict, target_repo: str) -> dict:
         "Turn the findings into a phased plan. Output ONLY the markdown body "
         "with these exact sections: Goal, Success Criteria, Scope, Safety, "
         "Inputs, Outputs, Test Plan, Verification, Edge Cases. Phases are "
-        "numbered `## Phase N` under Goal.\n\n"
-        f"Task spec:\n{json.dumps(spec)}\n\nFindings:\n{findings['findings']}"
+        "numbered `## Phase N` under Goal.
+
+"
+        f"Task spec:
+{json.dumps(spec)}
+
+Findings:
+{findings['findings']}"
     )
     slug = spec.get("slug") or "plan-1"
     print(f"[kit] planner output: length={len(plan_body)}", flush=True)
@@ -217,8 +242,16 @@ async def implement_phase(
         "the file's full path from the repository root, like "
         "````utils/temperature.py — and nothing else inside the block except "
         "the complete file content. Use four backticks for the outer block and "
-        "preserve any nested fences. Never touch anything outside Scope.\n\n"
-        f"Phase: {phase}\n\nCard:\n{card}\n\nTask spec:\n{json.dumps(spec)}"
+        "preserve any nested fences. Never touch anything outside Scope.
+
+"
+        f"Phase: {phase}
+
+Card:
+{card}
+
+Task spec:
+{json.dumps(spec)}"
     )
     return {"implementation": result}
 
@@ -232,7 +265,8 @@ def _parse_code_blocks(text: str) -> list[dict]:
     index = 0
     while index < len(lines):
         match = re.match(
-            r"^(?P<fence>`{3,})(?P<info>[^\s`]+)[ \t]*\r?\n?$", lines[index]
+            r"^(?P<fence>`{3,})(?P<info>[^s`]+)[ 	]*?
+?$", lines[index]
         )
         if not match:
             index += 1
@@ -248,12 +282,13 @@ def _parse_code_blocks(text: str) -> list[dict]:
         closing = None
         while cursor < len(lines):
             line = lines[cursor]
-            if re.match(rf"^{re.escape(fence)}[ \t]*\r?\n?$", line):
+            if re.match(rf"^{re.escape(fence)}[ 	]*?
+?$", line):
                 if nested == 0:
                     closing = cursor
                     break
                 nested -= 1
-            elif re.match(rf"^{re.escape(fence)}[^\s`]+", line):
+            elif re.match(rf"^{re.escape(fence)}[^s`]+", line):
                 nested += 1
             cursor += 1
 
@@ -294,9 +329,15 @@ async def test_phase(
         "Test Plan, and state the exact verification command. Every test file "
         "is one fenced code block whose info string is its full path, like "
         "````tests/test_temperature.py — complete file content inside. Use four "
-        "backticks for the outer block and preserve any nested fences.\n\nCard:\n"
-        f"{_repo(target_repo).read(f'plan/in-progress/{slug}.md')}\n\n"
-        f"Implementation:\n{implementation['implementation']}"
+        "backticks for the outer block and preserve any nested fences.
+
+Card:
+"
+        f"{_repo(target_repo).read(f'plan/in-progress/{slug}.md')}
+
+"
+        f"Implementation:
+{implementation['implementation']}"
     )
     return {"tests": tests}
 
@@ -343,7 +384,9 @@ async def review(
                         "security_review": None,
                         "approved": False,
                     }
-            changed_files.append(f"### {path}\n\n{content}")
+            changed_files.append(f"### {path}
+
+{content}")
     if not paths or missing:
         reason = (
             "no changed files supplied"
@@ -356,7 +399,9 @@ async def review(
             "approved": False,
         }
 
-    file_context = "\n\n".join(changed_files)
+    file_context = "
+
+".join(changed_files)
     reviewer = Specialist("code-reviewer", "TIER_REVIEW", repo)
     review = reviewer.ask(
         "Review the actual changed files against the card's Success "
@@ -365,9 +410,16 @@ async def review(
         "do not reject solely because commands cannot be executed, and "
         "separate unverified checks from concrete findings. Reply with "
         "`VERDICT: APPROVED` or `VERDICT: REJECTED` followed by findings, "
-        "one per line.\n\nCard:\n"
+        "one per line.
+
+Card:
+"
         + str(card)
-        + "\n\nChanged files:\n\n"
+        + "
+
+Changed files:
+
+"
         + file_context
     )
     security_review = None
@@ -377,9 +429,16 @@ async def review(
             "Security review of these actual changed files and card: "
             "vulnerabilities, threat model gaps, hardening. "
             "`VERDICT: APPROVED` or `VERDICT: REJECTED` with findings."
-            "\n\nCard:\n"
+            "
+
+Card:
+"
             + str(card)
-            + "\n\nChanged files:\n\n"
+            + "
+
+Changed files:
+
+"
             + file_context
         )
     return {
@@ -395,7 +454,10 @@ async def coach(spec: dict, slug: str, target_repo: str) -> dict:
     coach = Specialist("comprehension-coach", "TIER_FAST", _repo(target_repo))
     outcome = coach.ask(
         "Comprehension check for the developer, scaled to the change: NONE, "
-        "LIGHT or DEEP, with the questions if not NONE.\n\nCard:\n"
+        "LIGHT or DEEP, with the questions if not NONE.
+
+Card:
+"
         f"{_repo(target_repo).read(f'plan/complete/{slug}.md')}"
     )
     return {"coach": outcome}
@@ -429,6 +491,12 @@ async def write_memory(
     repo.append(file, content, f"kit: {kind}")
 
 
+@workflows.activity()
+async def ci_status(target_repo: str) -> dict:
+    """Read the CI state of the target repo's head commit."""
+    return _repo(target_repo).ci_status()
+
+
 @workflows.workflow.define(name="mistral-orchestrator")
 class OrchestratorWorkflow(workflows.InteractiveWorkflow):
     @workflows.workflow.entrypoint
@@ -446,8 +514,10 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
             )
 
         summary = (
-            f"Stack: {str(memory['profile'])[:200]}\n"
-            f"Stato: {str(memory['legacy_progress'])[:200]}\n"
+            f"Stack: {str(memory['profile'])[:200]}
+"
+            f"Stato: {str(memory['legacy_progress'])[:200]}
+"
         )
         if input.recall:
             await workflows_mistralai.send_assistant_message(
@@ -465,7 +535,9 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
         decision = await intake(request, memory)
         if decision.get("is_ambiguous"):
             await workflows_mistralai.send_assistant_message(
-                "Richiesta ambigua — riformulazione:\n\n" + decision["restatement"]
+                "Richiesta ambigua — riformulazione:
+
+" + decision["restatement"]
             )
             confirmation = await self.wait_for_input(
                 workflows_mistralai.ConfirmationInput(
@@ -494,7 +566,8 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
         if triage == "NONE" or input.quick:
             findings = await explore(spec, target_repo)
             await workflows_mistralai.send_assistant_message(
-                f"Quick path — findings:\n{findings['findings'][:1500]}"
+                f"Quick path — findings:
+{findings['findings'][:1500]}"
             )
             return workflows_mistralai.ChatAssistantWorkflowOutput(
                 content=[workflows_mistralai.TextOutput(text=findings["findings"])]
@@ -580,7 +653,8 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
                 execution_id, "issues", f"review round {rounds}: rejected", target_repo
             )
             await workflows_mistralai.send_assistant_message(
-                f"Review round {rounds} rifiutata:\n{verdict['review'][:1200]}"
+                f"Review round {rounds} rifiutata:
+{verdict['review'][:1200]}"
             )
 
         if not approved:
@@ -594,6 +668,25 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
                 )]
             )
 
+        ci = await ci_status(target_repo)
+        await workflows_mistralai.send_assistant_message(
+            f"CI su `{target_repo}`: {ci['state']}"
+            + (f" — {', '.join(ci['failed'])}" if ci.get("failed") else "")
+        )
+        if ci["state"] not in ("success", "none"):
+            await write_memory(
+                execution_id, "issues", f"ci: {ci['state']}", target_repo
+            )
+            return workflows_mistralai.ChatAssistantWorkflowOutput(
+                content=[workflows_mistralai.TextOutput(
+                    text=(
+                        f"Card `{planned['slug']}` non completata: CI "
+                        f"{ci['state']}. Verifica i check su `{target_repo}` "
+                        f"e rilancia il workflow."
+                    )
+                )]
+            )
+
         await board_move(planned["slug"], "in-progress", "qa", target_repo)
         await board_move(planned["slug"], "qa", "complete", target_repo)
         coaching = await coach(spec, planned["slug"], target_repo)
@@ -603,8 +696,10 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
         )
 
         closing = (
-            f"Card `{planned['slug']}` completata ({rounds + 1} round di review).\n"
-            f"Comprehension: {coaching['coach'][:400]}\n"
+            f"Card `{planned['slug']}` completata ({rounds + 1} round di review).
+"
+            f"Comprehension: {coaching['coach'][:400]}
+"
             f"Memoria di sessione: {paths['shard']}"
         )
         return workflows_mistralai.ChatAssistantWorkflowOutput(
