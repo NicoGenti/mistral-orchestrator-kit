@@ -24,7 +24,8 @@ port-studio/src/
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `kit_github_token` | GitHub PAT with read/write on the target repo (**required** — created as the workspace secret `kit_github_token`; the binding keeps the secret's case, and the worker also accepts `KIT_GITHUB_TOKEN`) | — |
-| `KIT_TARGET_REPO` | `owner/repo` the kit works on | `NicoGenti/mistral-kit-test` |
+| `KIT_TARGET_REPO` | Default `owner/repo` the kit works on | `NicoGenti/mistral-kit-test` |
+| `KIT_ALLOWED_REPOS` | Comma-separated `owner/repo` allowlist for the optional `target_repo` input. If unset, only `KIT_TARGET_REPO` is allowed. | `KIT_TARGET_REPO` |
 | `KIT_MODEL_ROUTER` | TIER_ROUTER model | `mistral-small-latest` |
 | `KIT_MODEL_REASONING` | TIER_REASONING model | `mistral-large-latest` |
 | `KIT_MODEL_CODE` | TIER_CODE model | `codestral-latest` |
@@ -34,6 +35,28 @@ port-studio/src/
 
 Tier fallbacks (one hop, per the contracts): `TIER_ROUTER → TIER_REASONING`,
 `TIER_REVIEW → TIER_CODE`.
+
+## Workflow input
+
+`KitInput` keeps `quick`, `research` and `recall`, and adds two optional fields:
+
+- `request`: when non-empty, skips the initial conversational prompt. Ambiguity
+  confirmation still uses the interactive input when required.
+- `target_repo`: `owner/repo` to use for this execution. It is validated before
+  bootstrap against `KIT_ALLOWED_REPOS` and propagated explicitly to every
+  activity. Precedence: input, `KIT_TARGET_REPO`, then the built-in default.
+
+```json
+{
+  "quick": false,
+  "research": false,
+  "recall": false,
+  "request": "Aggiungi il modulo temperature e i relativi test",
+  "target_repo": "NicoGenti/mistral-kit-test"
+}
+```
+
+Both fields can be omitted to preserve the existing conversational behavior.
 
 ## Run locally
 

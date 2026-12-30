@@ -10,7 +10,10 @@ Declarative spec for the Studio workflow `mistral-orchestrator`. Steps map
   `contracts/skills/workflow-intake/SKILL.md`).
 - `session.id` — the execution id; memory shard
   `.context/sessions/<session.id>/`.
-- `request.text` — the user request.
+- `request.text` — optional `KitInput.request`; when absent, the workflow waits
+  for the conversational request. Ambiguity confirmation remains interactive.
+- `target.repo` — optional `KitInput.target_repo`, validated before bootstrap
+  against `KIT_ALLOWED_REPOS`; precedence is input, `KIT_TARGET_REPO`, default.
 
 ## Steps
 

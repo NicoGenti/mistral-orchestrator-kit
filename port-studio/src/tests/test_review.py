@@ -4,6 +4,8 @@ from unittest.mock import AsyncMock, call, patch
 
 import workflows.orchestrator as orchestrator
 
+TARGET_REPO = "NicoGenti/mistral-kit-test"
+
 
 class ReviewActivityTests(unittest.IsolatedAsyncioTestCase):
     async def test_review_reads_actual_changed_files(self):
@@ -36,7 +38,7 @@ class ReviewActivityTests(unittest.IsolatedAsyncioTestCase):
             orchestrator, "Specialist", FakeSpecialist
         ):
             result = await orchestrator.review(
-                {}, "plan-test", False, ["utils/temperature.py"]
+                {}, "plan-test", False, ["utils/temperature.py"], TARGET_REPO
             )
 
         self.assertTrue(result["approved"])
@@ -61,7 +63,7 @@ class ReviewActivityTests(unittest.IsolatedAsyncioTestCase):
             orchestrator, "Specialist"
         ) as specialist:
             result = await orchestrator.review(
-                {}, "plan-test", False, ["utils/missing.py"]
+                {}, "plan-test", False, ["utils/missing.py"], TARGET_REPO
             )
 
         self.assertFalse(result["approved"])
@@ -88,7 +90,7 @@ class ReviewActivityTests(unittest.IsolatedAsyncioTestCase):
             orchestrator, "Specialist"
         ) as specialist:
             result = await orchestrator.review(
-                {}, "plan-test", False, ["tests/test_temperature.py"]
+                {}, "plan-test", False, ["tests/test_temperature.py"], TARGET_REPO
             )
 
         self.assertFalse(result["approved"])
@@ -98,10 +100,16 @@ class ReviewActivityTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
-    async def _run_flow(self, approved, max_review_rounds=1):
+    async def _run_flow(
+        self,
+        approved,
+        max_review_rounds=1,
+        request=None,
+        target_repo=TARGET_REPO,
+    ):
         memory = {
             "session_id": "session-test",
-            "target_repo": "NicoGenti/mistral-kit-test",
+            "target_repo": target_repo,
             "max_review_rounds": max_review_rounds,
             "profile": "profile",
             "repo_map": "map",
@@ -109,6 +117,13 @@ class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
             "legacy_decisions": "",
             "profiler_ran": False,
         }
+        bootstrap = AsyncMock(return_value=memory)
+        intake = AsyncMock(return_value={
+            "is_ambiguous": False,
+            "restatement": "",
+            "triage": "DEEP",
+            "security_sensitive": False,
+        })
         board_move = AsyncMock(return_value={"status": "ok"})
         board_release = AsyncMock(return_value={"status": "ok"})
         coach = AsyncMock(return_value={"coach": "NONE"})
@@ -117,26 +132,24 @@ class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
             "review": "VERDICT: APPROVED" if approved else "VERDICT: REJECTED",
             "security_review": None,
         })
-        apply_files = AsyncMock(side_effect=lambda spec, outputs, message: {
-            "status": "ok",
-            "written": [block["path"] for block in outputs],
-        })
+        apply_files = AsyncMock(
+            side_effect=lambda spec, outputs, message, target_repo: {
+                "status": "ok",
+                "written": [block["path"] for block in outputs],
+            }
+        )
 
         class FakeWorkflow:
-            async def wait_for_input(self, input):
-                return SimpleNamespace(
+            def __init__(self):
+                self.wait_for_input = AsyncMock(return_value=SimpleNamespace(
                     message=[SimpleNamespace(text="Add temperature conversion")]
-                )
+                ))
 
+        workflow = FakeWorkflow()
         with patch.multiple(
             orchestrator,
-            bootstrap=AsyncMock(return_value=memory),
-            intake=AsyncMock(return_value={
-                "is_ambiguous": False,
-                "restatement": "",
-                "triage": "DEEP",
-                "security_sensitive": False,
-            }),
+            bootstrap=bootstrap,
+            intake=intake,
             write_memory=AsyncMock(),
             explore=AsyncMock(return_value={"findings": "findings"}),
             plan=AsyncMock(return_value={"slug": "plan-test", "plan_body": "body"}),
@@ -166,47 +179,79 @@ class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
             AsyncMock(),
         ):
             output = await orchestrator.OrchestratorWorkflow.run.__wrapped__(
-                FakeWorkflow(), orchestrator.KitInput()
+                workflow,
+                orchestrator.KitInput(request=request, target_repo=target_repo),
             )
 
-        return output, board_move, board_release, coach, review
+        return {
+            "output": output,
+            "board_move": board_move,
+            "board_release": board_release,
+            "coach": coach,
+            "review": review,
+            "wait_for_input": workflow.wait_for_input,
+            "bootstrap": bootstrap,
+            "intake": intake,
+            "apply_files": apply_files,
+        }
 
     async def test_rejection_leaves_card_in_progress(self):
-        output, board_move, board_release, coach, review = await self._run_flow(False)
+        result = await self._run_flow(False)
 
-        self.assertIn("non completata", output.content[0].text)
-        self.assertIn("plan/in-progress/plan-test.md", output.content[0].text)
-        self.assertEqual(
-            board_move.await_args_list,
-            [call("plan-test", "draft", "in-progress")],
+        self.assertIn("non completata", result["output"].content[0].text)
+        self.assertIn(
+            "plan/in-progress/plan-test.md", result["output"].content[0].text
         )
-        coach.assert_not_awaited()
-        board_release.assert_not_awaited()
         self.assertEqual(
-            review.await_args.args[3],
+            result["board_move"].await_args_list,
+            [call("plan-test", "draft", "in-progress", TARGET_REPO)],
+        )
+        result["coach"].assert_not_awaited()
+        result["board_release"].assert_not_awaited()
+        self.assertEqual(
+            result["review"].await_args.args[3],
             ["utils/temperature.py", "README.md", "tests/test_temperature.py"],
         )
 
     async def test_approval_completes_card_after_actual_review_round(self):
-        output, board_move, board_release, coach, review = await self._run_flow(
-            True, max_review_rounds=2
-        )
+        result = await self._run_flow(True, max_review_rounds=2)
 
         self.assertEqual(
-            board_move.await_args_list,
+            result["board_move"].await_args_list,
             [
-                call("plan-test", "draft", "in-progress"),
-                call("plan-test", "in-progress", "qa"),
-                call("plan-test", "qa", "complete"),
+                call("plan-test", "draft", "in-progress", TARGET_REPO),
+                call("plan-test", "in-progress", "qa", TARGET_REPO),
+                call("plan-test", "qa", "complete", TARGET_REPO),
             ],
         )
-        coach.assert_awaited_once()
-        board_release.assert_awaited_once_with("plan-test", "complete")
-        self.assertIn("completata (1 round di review)", output.content[0].text)
+        result["coach"].assert_awaited_once()
+        result["board_release"].assert_awaited_once_with(
+            "plan-test", "complete", TARGET_REPO
+        )
+        self.assertIn(
+            "completata (1 round di review)", result["output"].content[0].text
+        )
         self.assertEqual(
-            review.await_args.args[3],
+            result["review"].await_args.args[3],
             ["utils/temperature.py", "README.md", "tests/test_temperature.py"],
         )
+        result["wait_for_input"].assert_awaited_once()
+
+    async def test_startup_request_skips_initial_input_prompt(self):
+        result = await self._run_flow(True, request="Add startup feature")
+
+        result["wait_for_input"].assert_not_awaited()
+        self.assertEqual(result["intake"].await_args.args[0], "Add startup feature")
+
+    async def test_target_repo_is_propagated_to_activities(self):
+        target_repo = "NicoGenti/other-repo"
+        result = await self._run_flow(True, target_repo=target_repo)
+
+        result["bootstrap"].assert_awaited_once_with(target_repo)
+        self.assertEqual(result["review"].await_args.args[4], target_repo)
+        self.assertEqual(result["board_move"].await_args.args[3], target_repo)
+        for apply_call in result["apply_files"].await_args_list:
+            self.assertEqual(apply_call.args[3], target_repo)
 
 
 if __name__ == "__main__":
