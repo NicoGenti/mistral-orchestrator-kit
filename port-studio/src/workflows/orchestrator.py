@@ -199,31 +199,44 @@ def _parse_code_blocks(text: str) -> list[dict]:
     import re
 
     lines = text.splitlines(keepends=True)
-    starts = []
-    for index, line in enumerate(lines):
+    extensions = (".py", ".md", ".ts", ".js", ".json", ".txt", ".toml", ".yml", ".yaml")
+    blocks = []
+    index = 0
+    while index < len(lines):
         match = re.match(
-            r"^(?P<fence>`{3,})(?P<info>[^\s`]+)[ \t]*\r?\n?$", line
+            r"^(?P<fence>`{3,})(?P<info>[^\s`]+)[ \t]*\r?\n?$", lines[index]
         )
         if not match:
+            index += 1
             continue
         info = match.group("info")
-        if "/" in info or info.endswith((".py", ".md", ".ts", ".js", ".json", ".txt", ".toml", ".yml", ".yaml")):
-            starts.append((index, match.group("fence"), info))
+        if "/" not in info and not info.endswith(extensions):
+            index += 1
+            continue
 
-    blocks = []
-    for position, (start, fence, info) in enumerate(starts):
-        end = starts[position + 1][0] if position + 1 < len(starts) else len(lines)
+        fence = match.group("fence")
+        cursor = index + 1
+        nested = 0
         closing = None
-        for index in range(start + 1, end):
-            if re.match(rf"^{re.escape(fence)}[ \t]*\r?\n?$", lines[index]):
-                closing = index
-                if len(fence) > 3:
+        while cursor < len(lines):
+            line = lines[cursor]
+            if re.match(rf"^{re.escape(fence)}[ \t]*\r?\n?$", line):
+                if nested == 0:
+                    closing = cursor
                     break
-        if closing is not None:
-            blocks.append({
-                "path": info,
-                "content": "".join(lines[start + 1:closing]),
-            })
+                nested -= 1
+            elif re.match(rf"^{re.escape(fence)}[^\s`]+", line):
+                nested += 1
+            cursor += 1
+
+        if closing is None:
+            index += 1
+            continue
+        blocks.append({
+            "path": info,
+            "content": "".join(lines[index + 1:closing]),
+        })
+        index = closing + 1
     return blocks
 
 
@@ -273,6 +286,8 @@ async def review(
             "approved": False,
         }
 
+    import ast
+
     changed_files = []
     missing = []
     for path in paths:
@@ -280,6 +295,18 @@ async def review(
         if content is None:
             missing.append(path)
         else:
+            if path.endswith(".py"):
+                try:
+                    ast.parse(content)
+                except SyntaxError as exc:
+                    return {
+                        "review": (
+                            f"VERDICT: REJECTED — Python syntax error in "
+                            f"{path}:{exc.lineno}: {exc.msg}"
+                        ),
+                        "security_review": None,
+                        "approved": False,
+                    }
             changed_files.append(f"### {path}\n\n{content}")
     if not paths or missing:
         reason = (
