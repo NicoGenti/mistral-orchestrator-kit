@@ -2,6 +2,20 @@
 
 from __future__ import annotations
 
+_CI_FAILING_CONCLUSIONS = {
+    "failure", "timed_out", "cancelled", "action_required", "stale",
+}
+
+
+def _ci_state(runs: list) -> str:
+    if not runs:
+        return "none"
+    if any(run.status != "completed" for run in runs):
+        return "pending"
+    if any(run.conclusion in _CI_FAILING_CONCLUSIONS for run in runs):
+        return "failure"
+    return "success"
+
 
 class Repo:
     """Thin wrapper over the target repository.
@@ -53,4 +67,23 @@ class Repo:
 
     def append(self, path: str, line: str, message: str) -> None:
         current = self.read(path) or ""
-        self.write(path, current + line + "\n", message)
+        self.write(path, current + line + "
+", message)
+
+    def ci_status(self, timeout_seconds: int = 600, interval_seconds: int = 15) -> dict:
+        """Return CI state for the head commit: success, failure, none or timeout."""
+        import time
+
+        sha = self._repo.get_branch("main").commit.sha
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            runs = list(self._repo.get_commit(sha).get_check_runs())
+            state = _ci_state(runs)
+            if state != "pending":
+                failed = sorted(
+                    {run.name for run in runs if run.conclusion in _CI_FAILING_CONCLUSIONS}
+                )
+                return {"state": state, "sha": sha, "failed": failed}
+            if time.monotonic() >= deadline:
+                return {"state": "timeout", "sha": sha, "failed": []}
+            time.sleep(interval_seconds)
