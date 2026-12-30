@@ -58,6 +58,58 @@ Tier fallbacks (one hop, per the contracts): `TIER_ROUTER → TIER_REASONING`,
 
 Both fields can be omitted to preserve the existing conversational behavior.
 
+## Branch isolation, Scope and merge gates
+
+The kit never commits implementation files directly to `main`.
+
+- Implementation and test writes go to `kit/<slug>`, created from `main` at the
+  start of the cycle. `.context/` session memory and `plan/` board cards stay
+  on `main`, as before.
+- After each implement+test round the kit opens (or reuses) a pull request from
+  `kit/<slug>` to `main`, titled `kit: <goal>` with the card as description.
+- `review` and `auto_approve` read the real PR diff (`Repo.pull_request_diff`),
+  not the file list reported by the model, and compare each changed file with
+  its original on `main`. `ci_status` reads the head of `kit/<slug>`, not
+  `main`.
+- Merge happens only when the review is approved (or auto-approved) and CI is
+  green on the PR head, with the reviewed SHA equal to the CI SHA and to the
+  current PR head. Otherwise the kit fixes on the same branch and repeats, up
+  to `KIT_MAX_REVIEW_ROUNDS`; the card stays in `plan/in-progress/` and `main`
+  is untouched. `auto_approve` refuses any diff that is out of Scope, an
+  unjustified integral rewrite, or without green CI on the same head.
+
+### Card Scope format
+
+The `## Scope` section of a plan card is the allowlist for changed files: one
+repo-relative path or simple glob per line, optionally bulleted and
+backtick-quoted. A trailing `/` means "everything under this directory".
+Free prose and `###` subsections are ignored.
+
+```markdown
+## Scope
+- src/components/Results.jsx
+- scripts/*.py
+- docs/
+```
+
+`apply_files` validates every output before writing anything and refuses
+out-of-Scope or unsafe paths. The PR diff is re-checked against the same Scope
+at review time; `.context/` and `plan/` are always rejected inside a PR.
+
+### Minimal diffs
+
+Full-file fenced blocks remain the transport format, but the developer is
+instructed to produce targeted edits and preserve unrelated lines. A changed
+file of at least 20 lines that preserves 20% or less of its original lines is
+treated as an integral rewrite and rejected unless the model output carries a
+marker line:
+
+```
+Rewrite-Justification: <path>: <reason>
+```
+
+Justified rewrites still go through the code reviewer.
+
 ## Run locally
 
 ```bash
