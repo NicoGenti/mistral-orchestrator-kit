@@ -106,6 +106,7 @@ class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
         max_review_rounds=1,
         request=None,
         target_repo=TARGET_REPO,
+        auto_approved=False,
     ):
         memory = {
             "session_id": "session-test",
@@ -131,6 +132,10 @@ class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
             "approved": approved,
             "review": "VERDICT: APPROVED" if approved else "VERDICT: REJECTED",
             "security_review": None,
+        })
+        auto_approve = AsyncMock(return_value={
+            "approved": auto_approved,
+            "review": "VERDICT: APPROVED" if auto_approved else "VERDICT: REJECTED",
         })
         apply_files = AsyncMock(
             side_effect=lambda spec, outputs, message, target_repo: {
@@ -171,6 +176,7 @@ class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
                 "tests": "```tests/test_temperature.py\nimport unittest\n```"
             }),
             review=review,
+            auto_approve=auto_approve,
             coach=coach,
             board_release=board_release,
         ), patch.object(
@@ -189,6 +195,7 @@ class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
             "board_release": board_release,
             "coach": coach,
             "review": review,
+            "auto_approve": auto_approve,
             "wait_for_input": workflow.wait_for_input,
             "bootstrap": bootstrap,
             "intake": intake,
@@ -202,12 +209,20 @@ class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(
             "plan/in-progress/plan-test.md", result["output"].content[0].text
         )
+        self.assertIn(
+            "auto-approvazione", result["output"].content[0].text
+        )
         self.assertEqual(
             result["board_move"].await_args_list,
             [call("plan-test", "draft", "in-progress", TARGET_REPO)],
         )
         result["coach"].assert_not_awaited()
         result["board_release"].assert_not_awaited()
+        result["auto_approve"].assert_awaited_once()
+        self.assertEqual(
+            result["auto_approve"].await_args.args[3],
+            ["VERDICT: REJECTED"],
+        )
         self.assertEqual(
             result["review"].await_args.args[3],
             ["utils/temperature.py", "README.md", "tests/test_temperature.py"],
@@ -228,6 +243,7 @@ class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
         result["board_release"].assert_awaited_once_with(
             "plan-test", "complete", TARGET_REPO
         )
+        result["auto_approve"].assert_not_awaited()
         self.assertIn(
             "completata (1 round di review)", result["output"].content[0].text
         )
@@ -236,6 +252,34 @@ class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
             ["utils/temperature.py", "README.md", "tests/test_temperature.py"],
         )
         result["wait_for_input"].assert_awaited_once()
+
+    async def test_auto_approve_completes_card_after_rejected_rounds(self):
+        result = await self._run_flow(False, auto_approved=True)
+
+        self.assertEqual(
+            result["board_move"].await_args_list,
+            [
+                call("plan-test", "draft", "in-progress", TARGET_REPO),
+                call("plan-test", "in-progress", "qa", TARGET_REPO),
+                call("plan-test", "qa", "complete", TARGET_REPO),
+            ],
+        )
+        result["coach"].assert_awaited_once()
+        result["board_release"].assert_awaited_once_with(
+            "plan-test", "complete", TARGET_REPO
+        )
+        self.assertIn(
+            "completata (2 round di review)", result["output"].content[0].text
+        )
+        result["auto_approve"].assert_awaited_once()
+        self.assertEqual(
+            result["auto_approve"].await_args.args[2],
+            ["utils/temperature.py", "README.md", "tests/test_temperature.py"],
+        )
+        self.assertEqual(
+            result["auto_approve"].await_args.args[3],
+            ["VERDICT: REJECTED"],
+        )
 
     async def test_startup_request_skips_initial_input_prompt(self):
         result = await self._run_flow(True, request="Add startup feature")

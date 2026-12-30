@@ -391,6 +391,56 @@ async def review(
 
 
 @workflows.activity()
+async def auto_approve(
+    spec: dict,
+    slug: str,
+    paths: list[str],
+    verdicts: list[str],
+    target_repo: str,
+) -> dict:
+    """Final approval gate: a code-review agent arbitrates the strict rounds.
+
+    When every strict review round was rejected, the code-reviewer re-assesses
+    the actual changed files against the card and auto-approves when the
+    findings are minor, cosmetic, unverified or already addressed. No human
+    approval is required to close the card.
+    """
+    repo = _repo(target_repo)
+    card = repo.read(f"plan/in-progress/{slug}.md")
+    if not card or not paths:
+        return {
+            "review": "VERDICT: REJECTED — card or changed files unavailable",
+            "approved": False,
+        }
+    changed_files = []
+    for path in paths:
+        content = repo.read(path)
+        if content is not None:
+            changed_files.append(f"### {path}\n\n{content}")
+    reviewer = Specialist("code-reviewer", "TIER_REVIEW", repo)
+    verdict = reviewer.ask(
+        "You are the final approval gate: the strict review rounds below "
+        "were all rejected. Re-assess the actual changed files against the "
+        "card's Success Criteria and the rejection findings. Auto-approve "
+        "with `VERDICT: APPROVED` when the findings are minor, cosmetic, "
+        "unverified or already addressed; reject with `VERDICT: REJECTED` "
+        "only for concrete blocking defects: broken behavior, security "
+        "issues or unmet Success Criteria. Reply with `VERDICT: APPROVED` "
+        "or `VERDICT: REJECTED` followed by findings, one per line."
+        "\n\nCard:\n"
+        + str(card)
+        + "\n\nChanged files:\n\n"
+        + "\n\n".join(changed_files)
+        + "\n\nStrict review rounds:\n"
+        + "\n".join(f"- {v}" for v in verdicts)
+    )
+    return {
+        "review": verdict,
+        "approved": "VERDICT: APPROVED" in verdict,
+    }
+
+
+@workflows.activity()
 async def coach(spec: dict, slug: str, target_repo: str) -> dict:
     coach = Specialist("comprehension-coach", "TIER_FAST", _repo(target_repo))
     outcome = coach.ask(
@@ -524,6 +574,7 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
 
         rounds = 0
         written_files = []
+        review_verdicts: list[str] = []
         approved = False
         while rounds < memory["max_review_rounds"]:
             implementation = await implement_phase(
@@ -578,6 +629,7 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
                 written_files,
                 target_repo,
             )
+            review_verdicts.append(verdict["review"])
             if verdict["approved"]:
                 approved = True
                 break
@@ -590,14 +642,40 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
             )
 
         if not approved:
-            return workflows_mistralai.ChatAssistantWorkflowOutput(
-                content=[workflows_mistralai.TextOutput(
-                    text=(
-                        f"Card `{planned['slug']}` non completata: review non "
-                        f"approvata dopo {rounds} round. Resta in "
-                        f"`plan/in-progress/{planned['slug']}.md`."
-                    )
-                )]
+            auto = await auto_approve(
+                spec,
+                planned["slug"],
+                written_files,
+                review_verdicts,
+                target_repo,
+            )
+            if not auto["approved"]:
+                await write_memory(
+                    execution_id,
+                    "issues",
+                    f"auto-approve rejected: {planned['slug']}",
+                    target_repo,
+                )
+                return workflows_mistralai.ChatAssistantWorkflowOutput(
+                    content=[workflows_mistralai.TextOutput(
+                        text=(
+                            f"Card `{planned['slug']}` non completata: review non "
+                            f"approvata dopo {rounds} round e auto-approvazione "
+                            f"da code-review rifiutata. Resta in "
+                            f"`plan/in-progress/{planned['slug']}.md`."
+                        )
+                    )]
+                )
+            approved = True
+            await write_memory(
+                execution_id,
+                "decisions",
+                f"auto-approved by code-review: {planned['slug']}",
+                target_repo,
+            )
+            await workflows_mistralai.send_assistant_message(
+                "Auto-approvazione da code-review per "
+                f"`{planned['slug']}`:\n{auto['review'][:1200]}"
             )
 
         ci = await ci_status(target_repo)
