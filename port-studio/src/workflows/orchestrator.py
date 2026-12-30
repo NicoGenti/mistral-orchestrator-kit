@@ -20,8 +20,29 @@ from . import plan_board
 from .repo_io import Repo
 from .special import Specialist, render_task_spec, task_spec_is_complete
 
-def _target_repo() -> str:
-    return os.environ.get("KIT_TARGET_REPO", "NicoGenti/mistral-kit-test")
+DEFAULT_TARGET_REPO = "NicoGenti/mistral-kit-test"
+
+
+def _default_target_repo() -> str:
+    return os.environ.get("KIT_TARGET_REPO", DEFAULT_TARGET_REPO)
+
+
+def resolve_target_repo(requested: str | None) -> str:
+    import re
+
+    target = (requested or _default_target_repo()).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", target):
+        raise ValueError("target_repo must use owner/repo format")
+
+    configured = os.environ.get("KIT_ALLOWED_REPOS")
+    allowed = (
+        {repo.strip() for repo in configured.split(",") if repo.strip()}
+        if configured and configured.strip()
+        else {_default_target_repo()}
+    )
+    if target not in allowed:
+        raise ValueError(f"target_repo '{target}' is not allowed by KIT_ALLOWED_REPOS")
+    return target
 
 
 def _github_token() -> str:
@@ -40,9 +61,11 @@ class KitInput(BaseModel):
     quick: bool = False
     research: bool = False
     recall: bool = False
+    request: str | None = None
+    target_repo: str | None = None
 
 
-def _repo() -> Repo:
+def _repo(target_repo: str) -> Repo:
     token = _github_token()
     kind = (
         "ghp_" if token.startswith("ghp_")
@@ -54,7 +77,7 @@ def _repo() -> Repo:
         f"[kit] github token diagnostic: length={len(token)} kind={kind}",
         flush=True,
     )
-    return Repo(token, _target_repo())
+    return Repo(token, target_repo)
 
 
 def _session_paths(execution_id: str) -> dict[str, str]:
@@ -69,13 +92,14 @@ def _session_paths(execution_id: str) -> dict[str, str]:
 
 
 @workflows.activity()
-async def bootstrap() -> dict:
+async def bootstrap(target_repo: str | None) -> dict:
     """Bootstrap: ensure scaffold, load session memory and repo map.
 
     Returns the generated session id (activities are the place for
     non-determinism; the workflow code above stays deterministic).
     """
-    repo = _repo()
+    target_repo = resolve_target_repo(target_repo)
+    repo = _repo(target_repo)
     profile = repo.read(".mistral-kit/PROJECT-PROFILE.md")
     scaffold_ok = all(
         repo.read_dir(f"plan/{col}") or repo.read(f"plan/{col}/.gitkeep") is not None
@@ -97,7 +121,7 @@ async def bootstrap() -> dict:
         profiler_ran = True
     return {
         "session_id": uuid.uuid4().hex[:16],
-        "target_repo": _target_repo(),
+        "target_repo": target_repo,
         "max_review_rounds": _max_review_rounds(),
         "profile": repo.read(".mistral-kit/PROJECT-PROFILE.md"),
         "repo_map": repo.read(".context/repo-map.md"),
@@ -132,12 +156,12 @@ async def intake(request: str, memory: dict) -> dict:
 
 
 @workflows.activity()
-async def explore(spec: dict) -> dict:
-    repo = _repo()
+async def explore(spec: dict, target_repo: str) -> dict:
+    repo = _repo(target_repo)
     explorer = Specialist("explorer", "TIER_FAST", repo)
     repo_map = repo.read(".context/repo-map.md")
     findings = explorer.ask(
-        f"Explore the repository {_target_repo()} at depth 'medium' for this task "
+        f"Explore the repository {target_repo} at depth 'medium' for this task "
         f"spec. Repo map:\n{repo_map}\n\nTask spec:\n{json.dumps(spec)}\n\n"
         "Report findings as one line per item: `path — finding`."
     )
@@ -145,8 +169,8 @@ async def explore(spec: dict) -> dict:
 
 
 @workflows.activity()
-async def plan(spec: dict, findings: dict) -> dict:
-    repo = _repo()
+async def plan(spec: dict, findings: dict, target_repo: str) -> dict:
+    repo = _repo(target_repo)
     planner = Specialist("planner", "TIER_REASONING", repo)
     plan_body = planner.ask(
         "Turn the findings into a phased plan. Output ONLY the markdown body "
@@ -161,17 +185,19 @@ async def plan(spec: dict, findings: dict) -> dict:
 
 
 @workflows.activity()
-async def board_new(slug: str, plan_body: str, memory_id: str) -> dict:
+async def board_new(
+    slug: str, plan_body: str, memory_id: str, target_repo: str
+) -> dict:
     if not plan_body or not plan_body.strip():
         return {
             "status": "error",
             "error": "planner returned an empty plan body; refusing to create an empty card",
         }
-    result = plan_board.new(_github_token(), _target_repo(), slug, plan_body)
+    result = plan_board.new(_github_token(), target_repo, slug, plan_body)
     if result.status == "error":
         return result.to_dict()
     claim = plan_board.claim(
-        _github_token(), _target_repo(), "draft", slug, memory_id
+        _github_token(), target_repo, "draft", slug, memory_id
     )
     out = result.to_dict()
     out["claim"] = claim.to_dict()
@@ -179,8 +205,10 @@ async def board_new(slug: str, plan_body: str, memory_id: str) -> dict:
 
 
 @workflows.activity()
-async def implement_phase(spec: dict, phase: str, slug: str) -> dict:
-    repo = _repo()
+async def implement_phase(
+    spec: dict, phase: str, slug: str, target_repo: str
+) -> dict:
+    repo = _repo(target_repo)
     developer = Specialist("developer-fixer", "TIER_CODE", repo)
     card = repo.read(f"plan/in-progress/{slug}.md") or repo.read(f"plan/draft/{slug}.md")
     result = developer.ask(
@@ -241,9 +269,11 @@ def _parse_code_blocks(text: str) -> list[dict]:
 
 
 @workflows.activity()
-async def apply_files(spec: dict, outputs: list[dict], message: str) -> dict:
+async def apply_files(
+    spec: dict, outputs: list[dict], message: str, target_repo: str
+) -> dict:
     """Materialize fenced-block files into the repository."""
-    repo = _repo()
+    repo = _repo(target_repo)
     written = []
     for block in outputs:
         path = block["path"]
@@ -255,15 +285,17 @@ async def apply_files(spec: dict, outputs: list[dict], message: str) -> dict:
 
 
 @workflows.activity()
-async def test_phase(spec: dict, implementation: dict, slug: str) -> dict:
-    tester = Specialist("test-engineer", "TIER_CODE", _repo())
+async def test_phase(
+    spec: dict, implementation: dict, slug: str, target_repo: str
+) -> dict:
+    tester = Specialist("test-engineer", "TIER_CODE", _repo(target_repo))
     tests = tester.ask(
         "Write the tests for this implementation as instructed by the card's "
         "Test Plan, and state the exact verification command. Every test file "
         "is one fenced code block whose info string is its full path, like "
         "````tests/test_temperature.py — complete file content inside. Use four "
         "backticks for the outer block and preserve any nested fences.\n\nCard:\n"
-        f"{_repo().read(f'plan/in-progress/{slug}.md')}\n\n"
+        f"{_repo(target_repo).read(f'plan/in-progress/{slug}.md')}\n\n"
         f"Implementation:\n{implementation['implementation']}"
     )
     return {"tests": tests}
@@ -271,9 +303,13 @@ async def test_phase(spec: dict, implementation: dict, slug: str) -> dict:
 
 @workflows.activity()
 async def review(
-    spec: dict, slug: str, security_sensitive: bool, paths: list[str]
+    spec: dict,
+    slug: str,
+    security_sensitive: bool,
+    paths: list[str],
+    target_repo: str,
 ) -> dict:
-    repo = _repo()
+    repo = _repo(target_repo)
     card = repo.read(f"plan/in-progress/{slug}.md")
     lowered = (card or "").lower()
     if not card or all(
@@ -355,29 +391,33 @@ async def review(
 
 
 @workflows.activity()
-async def coach(spec: dict, slug: str) -> dict:
-    coach = Specialist("comprehension-coach", "TIER_FAST", _repo())
+async def coach(spec: dict, slug: str, target_repo: str) -> dict:
+    coach = Specialist("comprehension-coach", "TIER_FAST", _repo(target_repo))
     outcome = coach.ask(
         "Comprehension check for the developer, scaled to the change: NONE, "
         "LIGHT or DEEP, with the questions if not NONE.\n\nCard:\n"
-        f"{_repo().read(f'plan/complete/{slug}.md')}"
+        f"{_repo(target_repo).read(f'plan/complete/{slug}.md')}"
     )
     return {"coach": outcome}
 
 
 @workflows.activity()
-async def board_move(slug: str, source: str, target: str) -> dict:
-    return plan_board.move(_github_token(), _target_repo(), source, target, slug).to_dict()
+async def board_move(
+    slug: str, source: str, target: str, target_repo: str
+) -> dict:
+    return plan_board.move(_github_token(), target_repo, source, target, slug).to_dict()
 
 
 @workflows.activity()
-async def board_release(slug: str, column: str) -> dict:
-    return plan_board.claim(_github_token(), _target_repo(), column, slug, "").to_dict()
+async def board_release(slug: str, column: str, target_repo: str) -> dict:
+    return plan_board.claim(_github_token(), target_repo, column, slug, "").to_dict()
 
 
 @workflows.activity()
-async def write_memory(execution_id: str, kind: str, content: str) -> None:
-    repo = _repo()
+async def write_memory(
+    execution_id: str, kind: str, content: str, target_repo: str
+) -> None:
+    repo = _repo(target_repo)
     paths = _session_paths(execution_id)
     file = {
         "progress": paths["progress"],
@@ -393,7 +433,8 @@ async def write_memory(execution_id: str, kind: str, content: str) -> None:
 class OrchestratorWorkflow(workflows.InteractiveWorkflow):
     @workflows.workflow.entrypoint
     async def run(self, input: KitInput) -> workflows_mistralai.ChatAssistantWorkflowOutput:
-        memory = await bootstrap()
+        memory = await bootstrap(input.target_repo)
+        target_repo = memory["target_repo"]
         execution_id = memory["session_id"]
         paths = _session_paths(execution_id)
         await workflows_mistralai.send_assistant_message(
@@ -415,9 +456,11 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
         else:
             await workflows_mistralai.send_assistant_message(summary)
 
-        await workflows_mistralai.send_assistant_message("Qual è la richiesta di lavoro?")
-        chat = await self.wait_for_input(workflows_mistralai.ChatInput())
-        request = chat.message[0].text if chat.message else ""
+        request = (input.request or "").strip()
+        if not request:
+            await workflows_mistralai.send_assistant_message("Qual è la richiesta di lavoro?")
+            chat = await self.wait_for_input(workflows_mistralai.ChatInput())
+            request = chat.message[0].text if chat.message else ""
 
         decision = await intake(request, memory)
         if decision.get("is_ambiguous"):
@@ -445,11 +488,11 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
             "security_sensitive": decision.get("security_sensitive", False),
             "slug": f"plan-{execution_id[:8]}",
         }
-        await write_memory(execution_id, "progress", f"request: {request}")
-        await write_memory(execution_id, "decisions", f"triage: {triage}")
+        await write_memory(execution_id, "progress", f"request: {request}", target_repo)
+        await write_memory(execution_id, "decisions", f"triage: {triage}", target_repo)
 
         if triage == "NONE" or input.quick:
-            findings = await explore(spec)
+            findings = await explore(spec, target_repo)
             await workflows_mistralai.send_assistant_message(
                 f"Quick path — findings:\n{findings['findings'][:1500]}"
             )
@@ -457,14 +500,18 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
                 content=[workflows_mistralai.TextOutput(text=findings["findings"])]
             )
 
-        findings = await explore(spec)
-        planned = await plan(spec, findings)
-        board = await board_new(planned["slug"], planned["plan_body"], execution_id)
+        findings = await explore(spec, target_repo)
+        planned = await plan(spec, findings, target_repo)
+        board = await board_new(
+            planned["slug"], planned["plan_body"], execution_id, target_repo
+        )
         if board.get("status") == "error":
             return workflows_mistralai.ChatAssistantWorkflowOutput(
                 content=[workflows_mistralai.TextOutput(text=f"Board error: {board}")]
             )
-        moved = await board_move(planned["slug"], "draft", "in-progress")
+        moved = await board_move(
+            planned["slug"], "draft", "in-progress", target_repo
+        )
         await workflows_mistralai.send_assistant_message(
             f"Card `{planned['slug']}` creata e claimed. Phases: {moved}"
         )
@@ -474,12 +521,15 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
         approved = False
         while rounds < memory["max_review_rounds"]:
             implementation = await implement_phase(
-                spec, f"round {rounds + 1}", planned["slug"]
+                spec, f"round {rounds + 1}", planned["slug"], target_repo
             )
             impl_files = _parse_code_blocks(implementation["implementation"])
             if impl_files:
                 applied = await apply_files(
-                    spec, impl_files, f"kit: implement {planned['slug']} round {rounds + 1}"
+                    spec,
+                    impl_files,
+                    f"kit: implement {planned['slug']} round {rounds + 1}",
+                    target_repo,
                 )
                 if applied.get("status") == "error":
                     return workflows_mistralai.ChatAssistantWorkflowOutput(
@@ -493,11 +543,16 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
                 await workflows_mistralai.send_assistant_message(
                     f"Implementate {len(applied['written'])} file: {', '.join(applied['written'])}"
                 )
-            tested = await test_phase(spec, implementation, planned["slug"])
+            tested = await test_phase(
+                spec, implementation, planned["slug"], target_repo
+            )
             test_files = _parse_code_blocks(tested["tests"])
             if test_files:
                 applied_tests = await apply_files(
-                    spec, test_files, f"kit: tests {planned['slug']} round {rounds + 1}"
+                    spec,
+                    test_files,
+                    f"kit: tests {planned['slug']} round {rounds + 1}",
+                    target_repo,
                 )
                 if applied_tests.get("status") == "error":
                     return workflows_mistralai.ChatAssistantWorkflowOutput(
@@ -511,14 +566,18 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
                     if path not in written_files
                 )
             verdict = await review(
-                spec, planned["slug"], spec["security_sensitive"], written_files
+                spec,
+                planned["slug"],
+                spec["security_sensitive"],
+                written_files,
+                target_repo,
             )
             if verdict["approved"]:
                 approved = True
                 break
             rounds += 1
             await write_memory(
-                execution_id, "issues", f"review round {rounds}: rejected"
+                execution_id, "issues", f"review round {rounds}: rejected", target_repo
             )
             await workflows_mistralai.send_assistant_message(
                 f"Review round {rounds} rifiutata:\n{verdict['review'][:1200]}"
@@ -535,11 +594,13 @@ class OrchestratorWorkflow(workflows.InteractiveWorkflow):
                 )]
             )
 
-        await board_move(planned["slug"], "in-progress", "qa")
-        await board_move(planned["slug"], "qa", "complete")
-        coaching = await coach(spec, planned["slug"])
-        await board_release(planned["slug"], "complete")
-        await write_memory(execution_id, "progress", f"closed: {planned['slug']}")
+        await board_move(planned["slug"], "in-progress", "qa", target_repo)
+        await board_move(planned["slug"], "qa", "complete", target_repo)
+        coaching = await coach(spec, planned["slug"], target_repo)
+        await board_release(planned["slug"], "complete", target_repo)
+        await write_memory(
+            execution_id, "progress", f"closed: {planned['slug']}", target_repo
+        )
 
         closing = (
             f"Card `{planned['slug']}` completata ({rounds + 1} round di review).\n"
