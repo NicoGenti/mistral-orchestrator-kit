@@ -76,6 +76,22 @@ class ParseCodeBlocksTests(unittest.TestCase):
             ],
         )
 
+    def test_simple_file_block_ignores_trailing_prose_and_fences(self):
+        text = (
+            "```tests/test_temperature.py\n"
+            "import unittest\n"
+            "```\n"
+            "The verification command is:\n"
+            "```bash\n"
+            "python -m unittest discover -s tests -v\n"
+            "```"
+        )
+
+        self.assertEqual(
+            _parse_code_blocks(text),
+            [{"path": "tests/test_temperature.py", "content": "import unittest\n"}],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

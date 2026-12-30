@@ -68,6 +68,34 @@ class ReviewActivityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("utils/missing.py", result["review"])
         specialist.assert_not_called()
 
+    async def test_review_rejects_invalid_python_before_model_review(self):
+        card = (
+            "## Goal\nAdd conversion\n"
+            "## Success Criteria\nCorrect conversion\n"
+            "## Scope\ntests/test_temperature.py\n"
+            "## Test Plan\nRun unittest\n"
+        )
+        files = {
+            "plan/in-progress/plan-test.md": card,
+            "tests/test_temperature.py": "import unittest\n```\n",
+        }
+
+        class FakeRepo:
+            def read(self, path):
+                return files.get(path)
+
+        with patch.object(orchestrator, "_repo", return_value=FakeRepo()), patch.object(
+            orchestrator, "Specialist"
+        ) as specialist:
+            result = await orchestrator.review(
+                {}, "plan-test", False, ["tests/test_temperature.py"]
+            )
+
+        self.assertFalse(result["approved"])
+        self.assertIn("tests/test_temperature.py", result["review"])
+        self.assertIn("syntax", result["review"].lower())
+        specialist.assert_not_called()
+
 
 class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
     async def _run_flow(self, approved, max_review_rounds=1):
