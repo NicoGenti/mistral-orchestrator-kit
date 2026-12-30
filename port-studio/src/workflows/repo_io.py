@@ -67,8 +67,7 @@ class Repo:
 
     def append(self, path: str, line: str, message: str) -> None:
         current = self.read(path) or ""
-        self.write(path, current + line + "
-", message)
+        self.write(path, current + line + "\n", message)
 
     def ci_status(self, timeout_seconds: int = 600, interval_seconds: int = 15) -> dict:
         """Return CI state for the head commit: success, failure, none or timeout."""
