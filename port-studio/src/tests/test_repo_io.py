@@ -280,3 +280,43 @@ class RepoBranchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RepoReadTests(unittest.TestCase):
+    def make_repo(self, github_repo):
+        repo = Repo.__new__(Repo)
+        repo._repo = github_repo
+        repo.name = "NicoGenti/mistral-kit-test"
+        return repo
+
+    def test_read_returns_empty_string_for_empty_files(self):
+        class FakeGithubRepo:
+            def get_contents(self, path, ref=None):
+                return SimpleNamespace(encoding="none", content="")
+
+        repo = self.make_repo(FakeGithubRepo())
+        self.assertEqual(repo.read("public/.gitkeep"), "")
+
+    def test_read_returns_none_for_directories(self):
+        class FakeGithubRepo:
+            def get_contents(self, path, ref=None):
+                return [SimpleNamespace(path="public/icon-512.png")]
+
+        repo = self.make_repo(FakeGithubRepo())
+        self.assertIsNone(repo.read("public"))
+
+    def test_read_decodes_text_files(self):
+        class FakeGithubRepo:
+            def get_contents(self, path, ref=None):
+                return SimpleNamespace(encoding="base64", decoded_content=b"ciao\n")
+
+        repo = self.make_repo(FakeGithubRepo())
+        self.assertEqual(repo.read("src/app.js"), "ciao\n")
+
+    def test_read_missing_file_returns_none(self):
+        class FakeGithubRepo:
+            def get_contents(self, path, ref=None):
+                raise GithubException(404)
+
+        repo = self.make_repo(FakeGithubRepo())
+        self.assertIsNone(repo.read("src/missing.js"))
