@@ -36,11 +36,17 @@ class Repo:
         from github.GithubException import GithubException  # type: ignore
 
         try:
-            return self._repo.get_contents(path, ref=ref).decoded_content.decode("utf-8")
+            item = self._repo.get_contents(path, ref=ref)
         except GithubException as exc:
             if exc.status == 404:
                 return None
             raise
+        if isinstance(item, list):
+            return None
+        if item.encoding == "none":
+            # GitHub reports encoding "none" for empty files
+            return ""
+        return item.decoded_content.decode("utf-8")
 
     def read_dir(self, path: str) -> list[str]:
         from github.GithubException import GithubException  # type: ignore
