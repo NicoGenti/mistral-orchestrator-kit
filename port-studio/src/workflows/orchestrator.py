@@ -245,7 +245,12 @@ async def implement_phase(
             else [pattern]
         )
         for path in paths:
-            content = repo.read(path, ref=branch)
+            try:
+                content = repo.read(path, ref=branch)
+            except UnicodeDecodeError:
+                # Binary in-scope files (images, fonts) are not editable as
+                # text: keep them out of the developer's context.
+                continue
             if content is not None:
                 originals[path] = content
     developer = Specialist("developer-fixer", "TIER_CODE", repo)
