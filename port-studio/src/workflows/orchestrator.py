@@ -238,6 +238,8 @@ async def implement_phase(
     )
     available = repo.list_files(ref=branch) if needs_listing else []
     originals = {}
+    omitted = []
+    originals_chars = 0
     for pattern in patterns:
         paths = (
             [path for path in available if _path_in_scope(path, [pattern])]
@@ -251,8 +253,15 @@ async def implement_phase(
                 # Binary in-scope files (images, fonts) are not editable as
                 # text: keep them out of the developer's context.
                 continue
-            if content is not None:
-                originals[path] = content
+            if content is None:
+                continue
+            if len(content) > 20000 or originals_chars + len(content) > 120000:
+                # Over the context budget: the developer can still read the
+                # file with repo.read when it actually needs to modify it.
+                omitted.append(path)
+                continue
+            originals[path] = content
+            originals_chars += len(content)
     developer = Specialist("developer-fixer", "TIER_CODE", repo)
     result = developer.ask(
         "Implement exactly this phase on the kit branch. Produce minimal, "
@@ -269,6 +278,13 @@ async def implement_phase(
         "four backticks for the outer block and preserve nested fences.\n\n"
         f"Branch: {branch}\nScope patterns:\n" + "\n".join(patterns)
         + "\n\nOriginal in-scope files:\n" + json.dumps(originals)
+        + (
+            "\n\nIn-scope files omitted from context because over the size budget"
+            " (read them with repo.read only if you must modify them): "
+            + ", ".join(omitted)
+            if omitted
+            else ""
+        )
         + f"\n\nPhase: {phase}\n\nCard:\n{card}\n\nTask spec:\n{json.dumps(spec)}"
     )
     return {"implementation": result, "branch": branch}
