@@ -168,6 +168,7 @@ async def explore(spec: dict, target_repo: str) -> dict:
     findings = explorer.ask(
         f"Explore the repository {target_repo} at depth 'medium' for this task "
         f"spec. Repo map:\n{repo_map}\n\nTask spec:\n{json.dumps(spec)}\n\n"
+        "Before reporting, read package.json (or the equivalent manifest), README.md, PROJECT_PROFILE.md if present, and the CI workflow files; never assume frameworks or directories not declared there. "
         "Report findings as one line per item: `path — finding`."
     )
     return {"findings": findings}
@@ -179,11 +180,10 @@ async def plan(spec: dict, findings: dict, target_repo: str) -> dict:
     planner = Specialist("planner", "TIER_REASONING", repo)
     plan_body = planner.ask(
         "Turn the findings into a phased plan. Output ONLY the markdown body "
-        "with these exact sections: Goal, Success Criteria, Scope, Safety, "
-        "Inputs, Outputs, Test Plan, Verification, Edge Cases. Phases are "
+        "with these exact level-2 headings, using ## and never #: ## Goal, ## Success Criteria, ## Scope, ## Safety, ## Inputs, ## Outputs, ## Test Plan, ## Verification, ## Edge Cases. Phases are "
         "numbered `## Phase N` under Goal. In Scope list every allowed file "
         "as one repository-relative path or simple glob per line, optionally "
-        "prefixed by '- '; do not use prose in Scope. Keep explanations in "
+        "prefixed by '- '; use a trailing '/' on directory entries when new files must be created inside them; never add prose, annotations, parentheses or backticks on Scope lines; avoid square brackets in paths; base Scope only on paths confirmed by the findings. Keep explanations in "
         "other sections.\n\n"
         f"Task spec:\n{json.dumps(spec)}\n\nFindings:\n{findings['findings']}"
     )
@@ -316,7 +316,7 @@ def _parse_code_blocks(text: str) -> list[dict]:
 
 def _card_section(card: str, section: str) -> str:
     match = re.search(
-        rf"^##\s+{re.escape(section)}\s*\n(.*?)(?=^##\s+|\Z)",
+        rf"^#{{1,6}}\s+{re.escape(section)}\s*\n(.*?)(?=^#{{1,6}}\s+|\Z)",
         card or "",
         flags=re.MULTILINE | re.DOTALL,
     )
@@ -343,8 +343,12 @@ def _is_main_only_path(path: str) -> bool:
 
 def _path_in_scope(path: str, patterns: list[str]) -> bool:
     return any(
-        path.startswith(pattern) if pattern.endswith("/")
-        else fnmatch.fnmatchcase(path, pattern)
+        path == pattern
+        or (
+            path.startswith(pattern)
+            if pattern.endswith("/")
+            else fnmatch.fnmatchcase(path, pattern)
+        )
         for pattern in patterns
     )
 
