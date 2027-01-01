@@ -79,5 +79,31 @@ class ImplementPhaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Scope", result["error"])
 
 
+    async def test_large_files_are_omitted_with_note(self):
+        class LargeRepo(FakeRepo):
+            def read(self, path, ref="main"):
+                if path == "public/big.js":
+                    return "x" * 25000
+                return super().read(path, ref=ref)
+
+            def list_files(self, ref="main"):
+                return ["src/percorsi.js", "public/big.js", "public/robots.txt"]
+
+        FakeSpecialist.prompts = []
+        with patch.object(orchestrator, "_repo", return_value=LargeRepo()), patch.object(
+            orchestrator, "Specialist", FakeSpecialist
+        ):
+            result = await orchestrator.implement_phase(
+                {}, "Phase 1", "plan-test", TARGET_REPO, branch="kit/plan-test"
+            )
+
+        self.assertEqual(result["implementation"], "implementation output")
+        prompt = FakeSpecialist.prompts[0]
+        self.assertNotIn("x" * 25000, prompt)
+        self.assertIn("public/big.js", prompt)
+        self.assertIn("omitted", prompt)
+        self.assertIn("User-agent: *", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()
