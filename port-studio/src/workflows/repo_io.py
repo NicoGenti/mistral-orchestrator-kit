@@ -32,21 +32,25 @@ class Repo:
         self._repo = Github(token).get_repo(name)
         self.name = name
 
-    def read(self, path: str, ref: str = "main") -> str | None:
+    def read_entry(self, path: str, ref: str = "main") -> tuple[str, str | None]:
+        """Return the entry type and, for text files, its decoded content."""
         from github.GithubException import GithubException  # type: ignore
 
         try:
             item = self._repo.get_contents(path, ref=ref)
         except GithubException as exc:
             if exc.status == 404:
-                return None
+                return ("missing", None)
             raise
         if isinstance(item, list):
-            return None
-        if item.encoding == "none":
-            # GitHub reports encoding "none" for empty files
-            return ""
-        return item.decoded_content.decode("utf-8")
+            return ("directory", None)
+        if getattr(item, "encoding", "base64") == "none":
+            # GitHub reports encoding "none" for empty files.
+            return ("file", "")
+        return ("file", item.decoded_content.decode("utf-8"))
+
+    def read(self, path: str, ref: str = "main") -> str | None:
+        return self.read_entry(path, ref=ref)[1]
 
     def read_dir(self, path: str) -> list[str]:
         from github.GithubException import GithubException  # type: ignore

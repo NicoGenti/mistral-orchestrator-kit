@@ -1,6 +1,11 @@
 import unittest
 
-from workflows.orchestrator import _card_section, _path_in_scope, _scope_patterns
+from workflows.orchestrator import (
+    _card_section,
+    _path_in_scope,
+    _safe_output_path,
+    _scope_patterns,
+)
 
 
 CARD_H2 = (
@@ -65,6 +70,27 @@ class PathInScopeTests(unittest.TestCase):
         self.assertFalse(
             _path_in_scope("pages/comune/perugia.js", ["pages/comune/[slug].js"])
         )
+
+    def test_brackets_stay_literal_inside_mixed_globs(self):
+        pattern = ["pages/*/[slug].js"]
+        self.assertTrue(_path_in_scope("pages/comune/[slug].js", pattern))
+        self.assertFalse(_path_in_scope("pages/comune/perugia.js", pattern))
+        self.assertFalse(_path_in_scope("pages/comune/s.js", pattern))
+
+    def test_question_mark_is_the_only_single_character_operator(self):
+        self.assertTrue(_path_in_scope("src/a1.py", ["src/a?.py"]))
+        self.assertFalse(_path_in_scope("src/a10.py", ["src/a?.py"]))
+
+
+class SafeOutputPathTests(unittest.TestCase):
+    def test_only_canonical_relative_file_paths_are_accepted(self):
+        self.assertTrue(_safe_output_path("src/app.py"))
+        for path in (
+            "./src/app.py", "src//app.py", "src/./app.py", "src/app.py/",
+            "../src/app.py", "/src/app.py", "src\\app.py", ".",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(_safe_output_path(path))
 
 
 if __name__ == "__main__":

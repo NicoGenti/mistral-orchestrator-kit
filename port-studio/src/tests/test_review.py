@@ -269,6 +269,7 @@ class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
         apply_failures=0,
         merge_result=None,
         ci_sha="branch-head",
+        rejection_text=None,
     ):
         """Drive the workflow; rounds is a list of (review_approved, ci_state)."""
         rounds = rounds or [(True, "success")]
@@ -307,7 +308,9 @@ class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
         })
         apply_state = {"count": 0}
 
-        async def apply_side_effect(spec, outputs, message, repo, branch=None):
+        async def apply_side_effect(
+            spec, outputs, message, repo, branch=None, targeted=False
+        ):
             apply_state["count"] += 1
             if apply_state["count"] <= apply_failures:
                 return {
@@ -342,7 +345,9 @@ class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
             lambda item: {
                 "approved": item[0],
                 "review": (
-                    "VERDICT: APPROVED" if item[0] else "VERDICT: REJECTED"
+                    "VERDICT: APPROVED"
+                    if item[0]
+                    else rejection_text or "VERDICT: REJECTED"
                 ),
                 "security_review": None,
                 "head_sha": "branch-head",
@@ -482,6 +487,13 @@ class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
         for single in result["apply_files"].await_args_list:
             self.assertEqual(single.kwargs["branch"], "kit/plan-test")
             self.assertEqual(single.args[3], TARGET_REPO)
+        self.assertEqual(
+            [
+                single.kwargs.get("targeted", False)
+                for single in result["apply_files"].await_args_list
+            ],
+            [True, False],
+        )
         result["ci_status"].assert_awaited_once_with(
             TARGET_REPO, branch="kit/plan-test"
         )
@@ -542,6 +554,18 @@ class WorkflowReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("round 2", second_phase)
         self.assertIn("CI on kit/plan-test", second_phase)
         self.assertIn("VERDICT: REJECTED", second_phase)
+
+    async def test_full_review_feedback_reaches_the_next_round(self):
+        rejection = "VERDICT: REJECTED\n" + ("detail " * 400)
+        result = await self._run_flow(
+            rounds=[(False, "failure"), (True, "success")],
+            max_review_rounds=2,
+            rejection_text=rejection,
+        )
+
+        second_phase = result["implement_phase"].await_args_list[1].args[1]
+        self.assertIn(rejection, second_phase)
+        self.assertGreater(len(rejection), 1500)
 
     async def test_auto_approve_with_green_ci_merges(self):
         result = await self._run_flow(

@@ -207,6 +207,10 @@ class ImplementPhaseTests(unittest.IsolatedAsyncioTestCase):
                     return "VALUE = 0\n"
                 return None
 
+            def read_entry(self, path, ref="main"):
+                content = self.read(path, ref=ref)
+                return ("missing", None) if content is None else ("file", content)
+
             def list_files(self, ref="main"):
                 return ["src/temperature.py"]
 
@@ -217,7 +221,11 @@ class ImplementPhaseTests(unittest.IsolatedAsyncioTestCase):
             def ask(self, prompt, json_mode=False):
                 events.append(("ask", self.agent_id))
                 prompts.append(prompt)
-                return "```src/temperature.py\nVALUE = 1\n```"
+                return (
+                    "```src/temperature.py\n"
+                    "<<<<<<< SEARCH\nVALUE = 0\n=======\nVALUE = 1\n"
+                    ">>>>>>> REPLACE\n```"
+                )
 
         with patch.object(orchestrator, "_repo", return_value=FakeRepo()), patch.object(
             orchestrator, "Specialist", FakeSpecialist
@@ -258,6 +266,9 @@ class ApplyFilesTests(unittest.IsolatedAsyncioTestCase):
                 if path == "plan/in-progress/plan-test.md" and ref == "main":
                     return self.card
                 return None
+
+            def read_entry(self, path, ref="main"):
+                return ("missing", None)
 
             def write(self, path, content, message, branch="main"):
                 self.writes.append((path, content, message, branch))
@@ -305,7 +316,7 @@ class ApplyFilesTests(unittest.IsolatedAsyncioTestCase):
             ["kit/plan-test", "kit/plan-test"],
         )
 
-    async def test_memory_and_board_stay_on_main_outside_scope(self):
+    async def test_memory_and_board_model_writes_are_rejected(self):
         outputs = [
             {"path": ".context/sessions/s/progress.md", "content": "progress\n"},
             {"path": "plan/in-progress/plan-test.md", "content": self.card},
@@ -320,8 +331,9 @@ class ApplyFilesTests(unittest.IsolatedAsyncioTestCase):
                 branch="kit/plan-test",
             )
 
-        self.assertEqual(result["status"], "ok")
-        self.assertEqual([write[3] for write in self.repo.writes], ["main", "main"])
+        self.assertEqual(result["status"], "error")
+        self.assertIn("main-only", result["error"])
+        self.assertEqual(self.repo.writes, [])
 
 
 if __name__ == "__main__":
