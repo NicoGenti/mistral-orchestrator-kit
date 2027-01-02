@@ -208,7 +208,9 @@ class RepoBranchTests(unittest.TestCase):
 
             def get_contents(self, path, ref=None):
                 text = "old\n" if ref == "main" else "new\n"
-                return SimpleNamespace(decoded_content=text.encode())
+                return SimpleNamespace(
+                    encoding="base64", decoded_content=text.encode()
+                )
 
         repo = self.make_repo(FakeGithubRepo())
 
@@ -320,3 +322,30 @@ class RepoReadTests(unittest.TestCase):
 
         repo = self.make_repo(FakeGithubRepo())
         self.assertIsNone(repo.read("src/missing.js"))
+
+    def test_read_entry_distinguishes_missing_directory_and_file(self):
+        class FakeGithubRepo:
+            def get_contents(self, path, ref=None):
+                if path == "missing":
+                    raise GithubException(404)
+                if path == "directory":
+                    return []
+                return SimpleNamespace(
+                    encoding="base64", decoded_content=b"text\n"
+                )
+
+        repo = self.make_repo(FakeGithubRepo())
+        self.assertEqual(repo.read_entry("missing"), ("missing", None))
+        self.assertEqual(repo.read_entry("directory"), ("directory", None))
+        self.assertEqual(repo.read_entry("file"), ("file", "text\n"))
+
+    def test_read_entry_preserves_binary_decode_errors(self):
+        class FakeGithubRepo:
+            def get_contents(self, path, ref=None):
+                return SimpleNamespace(
+                    encoding="base64", decoded_content=b"\x89PNG"
+                )
+
+        repo = self.make_repo(FakeGithubRepo())
+        with self.assertRaises(UnicodeDecodeError):
+            repo.read_entry("public/icon.png")

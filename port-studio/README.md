@@ -14,31 +14,22 @@ connected repository.
 ## Architecture
 
 ```
-                    ┌──────────────────────────────┐
- request ──────────▶│ intake (router step)         │  small/cheap model (TIER_ROUTER)
-                    │ restate-if-ambiguous + triage│  never writes code
-                    └───────┬──────────────────────┘
-                            │ NONE/LIGHT ──▶ direct specialist step
-                            │ DEEP ──▶ plan card (plan_board: new)
-                            ▼
-                    ┌──────────────────────────────┐
-                    │ explorer step (read-only)    │  TIER_FAST
-                    └───────┬──────────────────────┘
-                            ▼
-                    ┌──────────────────────────────┐
-                    │ planner step → plan/draft/   │  TIER_REASONING
-                    │ plan-writer step (board owner)│  TIER_REASONING
-                    └───────┬──────────────────────┘
-                            ▼  one phase at a time, fresh context per phase
-                    ┌──────────────────────────────┐
-                    │ developer-fixer step         │  TIER_CODE
-                    │ test-engineer step           │  TIER_CODE
-                    └───────┬──────────────────────┘
-                            ▼
-                    ┌──────────────────────────────┐
-                    │ security / code-reviewer step│  TIER_REASONING / TIER_REVIEW
-                    │ plan_board: move → qa/complete│
-                    └──────────────────────────────┘
+request -> intake: intent + ambiguity + triage (router, no writes)
+   |
+   ├── read_only or quick -> grounded explorer -> answer
+   │                         no scaffold, memory, board or code writes
+   |
+   └── implementation or missing intent
+           ├── reuse exact draft/in-progress card
+           │     └── explicit confirmation + exact previous claim for transfer
+           └── new card
+                 └── grounded explorer -> grounded planner -> draft
+
+reused/new in-progress card
+   -> developer SEARCH/REPLACE on kit/<slug>
+   -> test-engineer complete-file transport on kit/<slug>
+   -> actual PR diff + security review + CI on the same head
+   -> merge gates, otherwise full feedback to the next round
 ```
 
 ## Runtime mapping
@@ -74,5 +65,9 @@ connected repository.
 | Plan board | ✅ custom tool, deterministic logic reused |
 | 9-section task specs | ✅ as structured step inputs |
 | Session memory isolation | ✅ per-execution shards in the repo |
+| Read-only intent | ✅ explorer-only path with no writes |
+| Grounded explorer/planner | ✅ deterministic tree, evidence, file and line validation |
+| Card reuse and claim transfer | ✅ exact slug, explicit confirmation, expected previous claim |
+| Targeted developer edits | ✅ deterministic SEARCH/REPLACE with atomic validation |
 | Parallel delegations | ✅ native workflow fan-out |
 | Interactive user confirmation (ambiguous requests) | ⚠️ requires a Studio app front-end or a conversation step; in API-triggered runs, ambiguous requests are rejected with a restatement request instead |

@@ -12,10 +12,10 @@ port-studio/src/
 ├── pyproject.toml / uv.lock
 ├── entrypoints/worker.py       # discovers workflows in the `workflows` package
 ├── workflows/
-│   ├── orchestrator.py         # the conversational workflow + kit activities
-│   ├── special.py              # tier→model binding, contract-driven specialists
-│   ├── plan_board.py           # deterministic plan-board port (check/move/new/adopt/claim)
-│   └── repo_io.py              # GitHub repository access (memory, board, code)
+│   ├── orchestrator.py         # conversational workflow + kit activities
+│   ├── special.py              # tier/model binding and runtime boundaries
+│   ├── plan_board.py           # deterministic plan-board operations
+│   └── repo_io.py              # GitHub repository access and entry types
 └── contracts/                  # snapshot of contracts/ (scripts/sync-contracts.sh)
 ```
 
@@ -23,7 +23,7 @@ port-studio/src/
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `kit_github_token` | GitHub PAT with read/write on the target repo (**required** — created as the workspace secret `kit_github_token`; the binding keeps the secret's case, and the worker also accepts `KIT_GITHUB_TOKEN`) | — |
+| `kit_github_token` | GitHub PAT with read/write on the target repo (required; the worker also accepts `KIT_GITHUB_TOKEN`) | — |
 | `KIT_TARGET_REPO` | Default `owner/repo` the kit works on | `NicoGenti/mistral-kit-test` |
 | `KIT_ALLOWED_REPOS` | Comma-separated `owner/repo` allowlist for the optional `target_repo` input. If unset, only `KIT_TARGET_REPO` is allowed. | `KIT_TARGET_REPO` |
 | `KIT_MODEL_ROUTER` | TIER_ROUTER model | `mistral-small-latest` |
@@ -36,12 +36,12 @@ port-studio/src/
 Tier fallbacks (one hop, per the contracts): `TIER_ROUTER → TIER_REASONING`,
 `TIER_REVIEW → TIER_CODE`.
 
-## Workflow input
+## Workflow input and intent
 
 `KitInput` keeps `quick`, `research` and `recall`, and adds two optional fields:
 
 - `request`: when non-empty, skips the initial conversational prompt. Ambiguity
-  confirmation still uses the interactive input when required.
+  confirmation still uses interactive input when required.
 - `target_repo`: `owner/repo` to use for this execution. It is validated before
   bootstrap against `KIT_ALLOWED_REPOS` and propagated explicitly to every
   activity. Precedence: input, `KIT_TARGET_REPO`, then the built-in default.
@@ -56,59 +56,93 @@ Tier fallbacks (one hop, per the contracts): `TIER_ROUTER → TIER_REASONING`,
 }
 ```
 
-Both fields can be omitted to preserve the existing conversational behavior.
+Intent is classified separately from NONE/LIGHT/DEEP triage. `read_only` always
+takes the explorer-only quick path. Bootstrap is read-only, and this path performs
+no scaffold, memory, board, branch or implementation writes. Missing or uncertain
+intent fails safe toward `implementation`; triage alone never authorizes writes.
+Scaffold creation is deferred until an implementation path actually needs it.
+
+## Grounding and card reuse
+
+Bootstrap inventories draft and in-progress cards with Goal, Scope and claim.
+The intake may select an exact existing slug. Reuse skips planner and `board_new`;
+a draft is moved to in-progress after claiming. A card owned by another session
+requires explicit interactive transfer confirmation. The claim write supplies the
+exact previous `memory` as `expected_memory`; stale values and conflicts return
+`claim_conflict` without writing. Declining performs no duplicate, claim or
+implementation mutation.
+
+Explorer and planner receive a deterministic repository tree plus text evidence
+from manifests, documentation, project profile and CI workflows. Binary, missing
+and over-budget evidence is named as omitted. Every nonempty explorer finding
+must cite a real file; optional 1-based line ranges are checked against the file.
+Planner Scope entries must be grounded in the same tree. Evidence read errors are
+not silently converted into findings.
 
 ## Branch isolation, Scope and merge gates
 
 The kit never commits implementation files directly to `main`.
 
-- Implementation and test writes go to `kit/<slug>`, created from `main` at the
-  start of the cycle. `.context/` session memory and `plan/` board cards stay
-  on `main`, as before.
-- After each implement+test round the kit opens (or reuses) a pull request from
+- Implementation and test writes go only to `kit/<slug>`, created from `main`.
+  Model output can never write `.context/` or `plan/`; the orchestrator owns
+  session memory and board mutations through their dedicated activities.
+- `Repo.read_entry` distinguishes file, directory and missing entries. Binary
+  decode errors and directories are rejected before writes.
+- After each implement+test round the kit opens or reuses a pull request from
   `kit/<slug>` to `main`, titled `kit: <goal>` with the card as description.
-- `review` and `auto_approve` read the real PR diff (`Repo.pull_request_diff`),
-  not the file list reported by the model, and compare each changed file with
-  its original on `main`. `ci_status` reads the head of `kit/<slug>`, not
-  `main`.
-- Merge happens only when the review is approved (or auto-approved) and CI is
-  green on the PR head, with the reviewed SHA equal to the CI SHA and to the
-  current PR head. Otherwise the kit fixes on the same branch and repeats, up
-  to `KIT_MAX_REVIEW_ROUNDS`; the card stays in `plan/in-progress/` and `main`
-  is untouched. `auto_approve` refuses any diff that is out of Scope, an
-  unjustified integral rewrite, or without green CI on the same head.
+- `review` and `auto_approve` read the real PR diff, not the model-reported file
+  list. `ci_status` reads the head of `kit/<slug>`.
+- Merge requires an approved review, green CI on the PR head, and matching
+  reviewed, CI and current PR SHAs. Otherwise the card stays in progress and
+  `main` is untouched. Strict Scope and integral-rewrite gates remain in force.
 
 ### Card Scope format
 
-The `## Scope` section of a plan card is the allowlist for changed files: one
-repo-relative path or simple glob per line, optionally bulleted and
-backtick-quoted. A trailing `/` means "everything under this directory".
+The `## Scope` section is the allowlist for changed files: one repo-relative
+literal, glob or directory per line, optionally bulleted and backtick-quoted.
+Only `*` and `?` are glob operators. Square brackets are always literal,
+including inside mixed globs. A trailing `/` allows files under that directory.
 Free prose and `###` subsections are ignored.
 
 ```markdown
 ## Scope
 - src/components/Results.jsx
 - scripts/*.py
+- pages/comune/[slug].js
 - docs/
 ```
 
-`apply_files` validates every output before writing anything and refuses
-out-of-Scope or unsafe paths. The PR diff is re-checked against the same Scope
-at review time; `.context/` and `plan/` are always rejected inside a PR.
+Planner validates literals, matching globs and existing directories against the
+repository tree. New files planned by the model belong under an existing
+directory entry. `apply_files` validates every output path before any write and
+rejects unsafe, main-only or out-of-Scope paths.
 
-### Minimal diffs
+### Targeted developer edits and context budget
 
-Full-file fenced blocks remain the transport format, but the developer is
-instructed to produce targeted edits and preserve unrelated lines. A changed
-file of at least 20 lines that preserves 20% or less of its original lines is
-treated as an integral rewrite and rejected unless the model output carries a
-marker line:
+The developer uses fenced file blocks containing ordered SEARCH/REPLACE edits:
 
+````text
+```src/app.py
+<<<<<<< SEARCH
+exact existing text
+=======
+replacement text
+>>>>>>> REPLACE
 ```
-Rewrite-Justification: <path>: <reason>
-```
+````
 
-Justified rewrites still go through the code reviewer.
+Each nonempty SEARCH must match exactly once. Empty SEARCH is allowed only for a
+new or empty file. Missing, ambiguous, malformed and no-op edits are rejected.
+Multiple edits apply in output order, and every block is validated before the
+first write. Complete-file developer output is rejected. The test-engineer
+transport remains complete-file fenced blocks and is still subject to Scope and
+review gates.
+
+Developer context is capped at 20,000 characters per file and 120,000 characters
+across original files. Omitted, binary, missing and directory entries are named
+in the prompt. A final prompt over 160,000 characters returns `CONTEXT-ERROR`
+before the model call. Review and security feedback passes in full to the next
+round rather than being truncated.
 
 ## Run locally
 
@@ -117,25 +151,26 @@ uv sync --frozen
 export MISTRAL_API_KEY=...      # your API key (local dev only)
 export KIT_GITHUB_TOKEN=...     # PAT for the target repo
 uv run python -m entrypoints.worker
+uv run python -m unittest discover -s tests -v
 ```
 
 ## Deploy (managed)
 
 1. Push the repo; install the [Mistral GitHub App](https://github.com/apps/mistralai) on it.
-2. Create the secret `kit_github_token` in the deployment's workspace (lowercase: the binding carries the secret's name verbatim into the environment).
+2. Create the secret `kit_github_token` in the deployment's workspace.
 3. Create the deployment with:
    - repository: this repo, branch `main`
    - `build_directory`: `port-studio/src`
    - `dockerfile_path`: `Dockerfile`
-4. Run `mistral-orchestrator` from Studio or attach it in Vibe Work
-   (it returns `ChatAssistantWorkflowOutput`, so it publishes as an assistant).
+4. Run `mistral-orchestrator` from Studio or attach it in Vibe Work.
 
 ## Notes
 
-- The router invariant is structural: the intake step calls only the router
-  model with a classification prompt; it has no write primitives.
-- Session memory shards: `.context/sessions/<session-id>/` in the target repo
-  (progress / decisions / issues, append-only).
-- Plan board operations follow `contracts/board/PLAN-BOARD.md`; mutations
-  stay under `plan/` and the claim frontmatter enforces single-session
-  ownership of an in-progress card.
+- The router invariant is structural: intake has no write primitives.
+- Specialist runtime prompts declare no tools, treat repository contents as
+  untrusted data, and give the activity's explicit transport precedence over
+  generic contract Output formats.
+- Session memory shards live at `.context/sessions/<session-id>/` in the target
+  repository (progress / decisions / issues, append-only).
+- Plan board operations follow `contracts/board/PLAN-BOARD.md`; mutations stay
+  under `plan/` and claims enforce single-session ownership.

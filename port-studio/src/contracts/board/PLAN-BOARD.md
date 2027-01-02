@@ -29,7 +29,16 @@ error. Outcome is a JSON payload.
 | `move`  | Promotes a plan between columns (draft → in-progress → qa → complete). |
 | `new`   | Creates a plan card from a nine-section markdown body. |
 | `adopt` | Normalises a legacy/non-conforming plan file. |
-| `claim` | Sets or releases a card's `memory` (session id holding it). |
+| `claim` | Sets or releases a card's `memory`; optional `expected_memory` guards the exact previous claim. |
+
+## Claim transfer
+
+Reusing a draft or in-progress card must not create a duplicate. A card already
+claimed by another session requires explicit interactive confirmation before
+ownership transfers. The write must supply the exact previous `memory` value as
+`expected_memory`; a stale or different value fails with `claim_conflict` and
+performs no write. Declining the confirmation performs no claim, card or
+implementation mutation.
 
 ## Authorization
 

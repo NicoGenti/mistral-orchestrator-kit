@@ -111,27 +111,55 @@ def new(github_token: str, repo_name: str, slug: str, body: str) -> BoardResult:
     return result
 
 
-def claim(github_token: str, repo_name: str, column: str, slug: str, memory: str) -> BoardResult:
-    """Set or release (memory='') a card's memory frontmatter."""
+def claim(
+    github_token: str,
+    repo_name: str,
+    column: str,
+    slug: str,
+    memory: str,
+    expected_memory: str | None = None,
+) -> BoardResult:
+    """Set or release a claim, optionally guarding an exact previous owner."""
     path = _board_path(column, slug)
     repo = _repo(github_token, repo_name)
     file = repo.get_contents(path)
     body = file.decoded_content.decode("utf-8")
+    existing = next(
+        (line for line in body.splitlines() if line.startswith("memory:")),
+        None,
+    )
+    current = existing.split(":", 1)[1].strip() if existing else ""
+    if expected_memory is not None and current != expected_memory:
+        return BoardResult(
+            status="error",
+            error="claim_conflict",
+            data={
+                "code": "claim_conflict",
+                "detail": "card claim changed before the transfer",
+                "expected_memory": expected_memory,
+                "current_memory": current,
+            },
+        )
+    if memory and expected_memory is None and current not in ("", memory):
+        return BoardResult(
+            status="error",
+            error="claim_conflict",
+            data={
+                "code": "claim_conflict",
+                "detail": f"card claimed by another session: {current}",
+                "current_memory": current,
+            },
+        )
     if not memory:
         updated = "\n".join(
             line for line in body.splitlines() if not line.startswith("memory:")
         )
     else:
-        existing = next((l for l in body.splitlines() if l.startswith("memory:")), None)
-        if existing and existing.split(":", 1)[1].strip() not in ("", memory):
-            return BoardResult(
-                status="error",
-                error=f"card claimed by another session: {existing.split(':', 1)[1].strip()}",
-            )
         lines = body.splitlines()
-        if any(l.startswith("memory:") for l in lines):
+        if any(line.startswith("memory:") for line in lines):
             updated = "\n".join(
-                f"memory: {memory}" if l.startswith("memory:") else l for l in lines
+                f"memory: {memory}" if line.startswith("memory:") else line
+                for line in lines
             )
         else:
             updated = body.replace("---\n", f"---\nmemory: {memory}\n", 1)
